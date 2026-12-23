@@ -1,0 +1,120 @@
+# glossa
+
+`glossa` (Greek *γλῶσσα*, a marginal gloss) is a minimal English-Chinese translator built for reading. Copy a word for a dictionary card, copy a sentence for a translation, or type directly, then dismiss it with `Esc`. No settings dialog, no API keys, and no background daemon.
+
+## What glossa does
+
+- Translates sentences and paragraphs with Bilibili `Index-Translate-35B-A3B` first and falls back to Microsoft Edge under a 60-second in-memory cooldown.
+- Looks up single English words concurrently against Youdao Dict JSON and Free Dictionary API within a 2-second budget, caches up to 128 successful word cards by exact case, and falls back to prose translation on a miss or timeout.
+- Renders on the CPU with `cpui`, so it requires no GPU context, no GTK4 runtime, and no OpenSSL.
+- Follows Linux GTK4 or GTK3 desktop colors and UI font when present, and falls back to default `cpui` styling on other environments.
+- Watches Wayland clipboard updates while the window is open, ignores pre-existing clipboard contents on a plain launch, skips `CLIPBOARD_STATE=sensitive` and non-text MIME types, and suppresses self-copy loops.
+- Saves resized window dimensions and font size changes automatically in `$XDG_STATE_HOME/glossa/state.toml`.
+
+## Install with Nix
+
+Add the flake input to your configuration.
+
+```nix
+{
+	inputs = {
+		nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+		glossa = {
+			url = "github:AttackerIV/glossa";
+			inputs.nixpkgs.follows = "nixpkgs";
+		};
+	};
+}
+```
+
+Enable the Home Manager module.
+
+```nix
+{
+	imports = [ inputs.glossa.homeManagerModules.default ];
+	programs.glossa.enable = true;
+}
+```
+
+You can also run the package directly without installing it.
+
+```bash
+nix run github:AttackerIV/glossa
+```
+
+## Use glossa
+
+Launch the floating window in wait mode. Plain launches start on the empty view and translate only new clipboard copies or manual input.
+
+```bash
+glossa
+```
+
+Trigger a single lookup from the command line or a window manager keybinding. Running `glossa` while a window is already open forwards the request to the existing window and focuses it.
+
+```bash
+glossa --from-primary
+glossa --from-clipboard
+glossa --text "conserve"
+```
+
+Pass `GLOSSA_DEBUG=1` to write diagnostic logs to `stderr`. `glossa` never writes log files under `/tmp`.
+
+```bash
+GLOSSA_DEBUG=1 glossa
+```
+
+Set `GLOSSA_NO_WATCH=1` to disable live clipboard watching while the window is open.
+
+### Window shortcuts
+
+- Press `Enter` in the bottom input slot to translate typed text.
+- Press `Ctrl+=`, `Ctrl+-`, or `Ctrl+0` to increase, decrease, or reset the text size.
+- Drag-select text in any translation or word card, then press `Ctrl+C` or right-click to copy.
+- Click the bottom-right copy button to copy the full plain-text result.
+- Press `Esc` to close the window. While an input method is composing preedit text, `Esc` cancels composition instead of closing the window.
+
+## Configure Niri
+
+Add a floating window rule and keybindings to your Niri configuration.
+
+```kdl
+window-rule {
+	match app-id=r#"^io\.github\.attackeriv\.glossa$"#
+	open-floating true
+}
+
+binds {
+	Mod+T { spawn "glossa"; }
+	Mod+Shift+T { spawn "glossa" "--from-primary"; }
+}
+```
+
+## Develop locally
+
+Enter the development shell and run the full check suite.
+
+```bash
+nix develop
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+nix flake check
+```
+
+Run the opt-in live network smoke test against Youdao, Free Dictionary API, `Index`, and `Edge`.
+
+```bash
+cargo test -- --ignored
+```
+
+## Acknowledgments
+
+- [cpui](https://github.com/DEEIX-AI/cpui). CPU-rendered Rust UI library powering the floating window shell.
+- [wl-clipboard](https://github.com/bugaevc/wl-clipboard). Wayland clipboard read, write, and watch integration on Linux.
+- [FluentRead](https://github.com/Bistutu/FluentRead). Inspiration for direct-access, zero-key translation routing and decoupled dictionary lookup.
+- [Free Dictionary API](https://github.com/meetDeveloper/freeDictionaryAPI). Open-source English dictionary data source.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
