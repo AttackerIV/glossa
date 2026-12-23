@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.nix_system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nix_system: x86_64-linux
+            runner: ubuntu-22.04
+          - nix_system: aarch64-linux
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package tarball
+        env:
+          TAG: ${{ github.ref_name }}
+          NIX_SYSTEM: ${{ matrix.nix_system }}
+        run: |
+          VERSION="${TAG#v}"
+          ARCHIVE="glossa-${VERSION}-${NIX_SYSTEM}.tar.gz"
+          tar -czf "${ARCHIVE}" -C target/release glossa
+          HASH="sha256-$(openssl dgst -sha256 -binary "${ARCHIVE}" | openssl base64 -A)"
+          echo "${HASH}" > "${ARCHIVE}.sri"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.nix_system }}
+          path: |
+            glossa-*.tar.gz
+            glossa-*.tar.gz.sri
+
+  publish:
+    name: Publish GitHub Release & update nix/sources.json
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" dist/glossa-*.tar.gz \
+            --title "glossa ${TAG}" \
+            --generate-notes
+      - name: Update nix/sources.json
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          VERSION="${TAG#v}"
+          X86_HASH="$(cat "dist/glossa-${VERSION}-x86_64-linux.tar.gz.sri")"
+          ARM_HASH="$(cat "dist/glossa-${VERSION}-aarch64-linux.tar.gz.sri")"
+          cat > nix/sources.json <<EOF
+          {
+            "version": "${VERSION}",
+            "platforms": {
+              "x86_64-linux": {
+                "url": "https://github.com/${REPO}/releases/download/${TAG}/glossa-${VERSION}-x86_64-linux.tar.gz",
+                "hash": "${X86_HASH}"
+              },
+              "aarch64-linux": {
+                "url": "https://github.com/${REPO}/releases/download/${TAG}/glossa-${VERSION}-aarch64-linux.tar.gz",
+                "hash": "${ARM_HASH}"
+              }
+            }
+          }
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add nix/sources.json
+          git commit -m "chore(nix): update prebuilt hashes for ${TAG}"
+          git push origin main
