@@ -1,0 +1,13 @@
+{
+  "version": "0.1.0",
+  "platforms": {
+    "x86_64-linux": {
+      "url": "",
+      "hash": ""
+    },
+    "aarch64-linux": {
+      "url": "",
+      "hash": ""
+    }
+  }
+}
