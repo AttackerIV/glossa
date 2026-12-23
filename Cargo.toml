@@ -1,22 +1,26 @@
 [package]
-name = "translator-gtk"
+name = "glossa"
 version = "0.1.0"
 edition = "2021"
+description = "A marginal gloss for reading: zero-config English-Chinese lookup and translation"
+license = "MIT"
+repository = "https://github.com/AttackerIV/glossa"
 
 [dependencies]
-gtk4 = "0.9"
-glib = "0.20"
+cpui = "0.4.3"
+cpui-desktop = "0.4.3"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip", "socks"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-reqwest = { version = "0.12", features = ["blocking", "json"] }
-md5 = "0.7"
+toml = "0.8"
 urlencoding = "2.1"
-rand = "0.8"
-futures-channel = "0.3"
-futures-util = "0.3"
+
+[patch.crates-io]
+# Temporary Wayland clipboard + selectable RichText context-menu patch on top of cpui v0.4.3.
+# Remove once DEEIX-AI/cpui lands both fixes upstream.
+cpui = { git = "https://github.com/AttackerIV/cpui", rev = "1885abccd61a6baed615ed624d66b199e1011328" }
 
 [profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
+opt-level = 2
+lto = "thin"
 strip = true
