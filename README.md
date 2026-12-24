@@ -1,5 +1,7 @@
 # glossa
 
+**English** · [简体中文](README.zh-CN.md)
+
 `glossa` (Greek *γλῶσσα*, a marginal gloss) is a minimal English-Chinese translator built for reading. Copy a word for a dictionary card, copy a sentence for a translation, or type directly, then dismiss it with `Esc`. No settings dialog, no API keys, and no background daemon.
 
 <p align="center">
