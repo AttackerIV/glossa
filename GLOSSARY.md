@@ -33,9 +33,9 @@ Live monitoring of desktop clipboard (`Copy` mode) or highlighted selection (`Se
 _Avoid_: background daemon, polling loop
 
 **One-Shot Trigger**:
-A direct CLI invocation (`--from-primary`, `--from-clipboard`, or `--text`) that translates supplied text, a selection, or a clipboard snapshot in one step and focuses the floating window.
-_Avoid_: CLI mode, quick translate
+A direct CLI invocation (`--from-selection`, `--from-clipboard`, or `--text`) that translates supplied text, a highlighted selection, or a clipboard snapshot in one step and focuses the floating window.
+_Avoid_: CLI mode, quick translate, `--from-primary`
 
 **App State**:
-Automatically persisted visual and capture preferences (window width, window height, result font size, and `Copy` or `Select` watch mode) stored in `$XDG_STATE_HOME/glossa/state.toml` rather than a user-edited configuration file.
+Automatically persisted visual and capture preferences (window width, window height, result font size, and `Copy` or `Select` watch mode) stored in the platform's local state directory (`state.toml`) rather than a user-edited configuration file.
 _Avoid_: config, settings, preferences file
