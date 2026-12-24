@@ -7,16 +7,16 @@ mod index;
 
 use card::WordCard;
 use dict::{WordCache, WORD_CACHE_CAPACITY};
-use reqwest::blocking::Client;
+use reqwest::Client;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DICT_BUDGET: Duration = Duration::from_secs(2);
-const FALLBACK_COOLDOWN: Duration = Duration::from_secs(60);
+const FALLBACK_COOLDOWN: Duration = Duration::from_secs(300);
+const MAX_IDLE_PER_HOST: usize = 2;
 
 /// Built-in zero-key **Translation Engine**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -127,7 +127,7 @@ impl std::error::Error for TranslateError {}
 
 /// Lightweight in-memory **Fallback Chain** with per-engine cooldown
 /// (Circuit Breaker) in fixed priority order: `Index` first, then `Edge`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FallbackChain {
     priority: [TranslationEngine; 2],
     cooldown_duration: Duration,
@@ -257,12 +257,12 @@ pub fn extract_headword(text: &str) -> Option<String> {
     has_letter.then(|| candidate.to_owned())
 }
 
-/// Shared translation service owning the pooled `rustls` HTTP client,
+/// Single-owner async translation service owning the pooled `rustls` HTTP client,
 /// **Fallback Chain**, and positive-only **Word Card** LRU cache.
 pub struct Translator {
     client: Client,
-    fallback: Mutex<FallbackChain>,
-    word_cache: Mutex<WordCache>,
+    fallback: FallbackChain,
+    word_cache: WordCache,
 }
 
 impl Translator {
@@ -270,42 +270,50 @@ impl Translator {
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
+            .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
             .user_agent(concat!("glossa/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| TranslateError::ClientInit(err.to_string()))?;
 
         Ok(Self {
             client,
-            fallback: Mutex::new(FallbackChain::new(FALLBACK_COOLDOWN)),
-            word_cache: Mutex::new(WordCache::new(WORD_CACHE_CAPACITY)),
+            fallback: FallbackChain::new(FALLBACK_COOLDOWN),
+            word_cache: WordCache::new(WORD_CACHE_CAPACITY),
+        })
+    }
+
+    /// Returns a cached English **Word Card** immediately without network I/O.
+    pub fn cached_word(&mut self, text: &str) -> Option<TranslationResult> {
+        let headword = extract_headword(text.trim())?;
+        // Preserve case in the cache key so `US` vs `us` and `Polish` vs `polish`
+        // never collide on distinct dictionary entries.
+        let card = self.word_cache.get(&headword)?;
+        crate::debug_log!("word cache hit: {headword}");
+        Some(TranslationResult {
+            output: TranslationOutput::WordCard(card),
+            source: ResultSource::Dictionary,
         })
     }
 
     /// Translates `text`, routing ASCII English **Headwords** through **Word Lookup**
     /// first and transparently falling back to **Text Translation** on miss/timeout.
-    pub fn translate(&self, text: &str) -> Result<TranslationResult, TranslateError> {
+    ///
+    /// Cancellation-safe: dropping the returned future cancels any in-flight HTTP
+    /// requests and discards staged cooldown updates so superseded jobs never
+    /// poison the **Fallback Chain**.
+    pub async fn translate(&mut self, text: &str) -> Result<TranslationResult, TranslateError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(TranslateError::EmptyInput);
         }
 
-        if let Some(headword) = extract_headword(trimmed) {
-            // Preserve case in the cache key so `US` vs `us` and `Polish` vs `polish`
-            // never collide on distinct dictionary entries.
-            if let Ok(mut cache) = self.word_cache.lock() {
-                if let Some(card) = cache.get(&headword) {
-                    crate::debug_log!("word cache hit: {headword}");
-                    return Ok(TranslationResult {
-                        output: TranslationOutput::WordCard(card),
-                        source: ResultSource::Dictionary,
-                    });
-                }
-            }
+        if let Some(cached) = self.cached_word(trimmed) {
+            return Ok(cached);
+        }
 
-            if let Some(card) = dict::lookup_word(&self.client, &headword, DICT_BUDGET) {
-                if let Ok(mut cache) = self.word_cache.lock() {
-                    cache.insert(headword, card.clone());
-                }
+        if let Some(headword) = extract_headword(trimmed) {
+            if let Some(card) = dict::lookup_word(&self.client, &headword, DICT_BUDGET).await {
+                self.word_cache.insert(headword, card.clone());
                 return Ok(TranslationResult {
                     output: TranslationOutput::WordCard(card),
                     source: ResultSource::Dictionary,
@@ -314,31 +322,26 @@ impl Translator {
             crate::debug_log!("word lookup missed for '{headword}', falling back to prose");
         }
 
-        self.translate_prose(trimmed)
+        self.translate_prose(trimmed).await
     }
 
-    fn translate_prose(&self, text: &str) -> Result<TranslationResult, TranslateError> {
+    async fn translate_prose(&mut self, text: &str) -> Result<TranslationResult, TranslateError> {
         let direction = detect_direction(text);
-        let now = Instant::now();
-        let candidates = self
-            .fallback
-            .lock()
-            .map(|mut chain| chain.candidates(now))
-            .unwrap_or_else(|_| vec![TranslationEngine::Index, TranslationEngine::Edge]);
+        let mut staged = self.fallback.clone();
+        let candidates = staged.candidates(Instant::now());
 
         let primary = TranslationEngine::Index;
         let mut errors = Vec::new();
 
         for engine in candidates {
             let attempt = match engine {
-                TranslationEngine::Index => index::translate(&self.client, text, direction),
-                TranslationEngine::Edge => edge::translate(&self.client, text, direction),
+                TranslationEngine::Index => index::translate(&self.client, text, direction).await,
+                TranslationEngine::Edge => edge::translate(&self.client, text, direction).await,
             };
             match attempt {
                 Ok(translated) => {
-                    if let Ok(mut chain) = self.fallback.lock() {
-                        chain.mark_succeeded(engine);
-                    }
+                    staged.mark_succeeded(engine);
+                    self.fallback = staged;
                     let fell_back_from = (engine != primary).then_some(primary);
                     return Ok(TranslationResult {
                         output: TranslationOutput::Text(translated),
@@ -350,14 +353,13 @@ impl Translator {
                 }
                 Err(err) => {
                     crate::debug_log!("{} failed: {err}", engine.display_name());
-                    if let Ok(mut chain) = self.fallback.lock() {
-                        chain.mark_failed(engine, Instant::now());
-                    }
+                    staged.mark_failed(engine, Instant::now());
                     errors.push(err.to_string());
                 }
             }
         }
 
+        self.fallback = staged;
         Err(TranslateError::AllEnginesFailed(errors.join("; ")))
     }
 }
@@ -434,19 +436,27 @@ mod tests {
     #[test]
     #[ignore = "hits live network endpoints"]
     fn live_translation_and_dictionary_smoke_test() {
-        let translator = Translator::new().expect("client init");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let mut translator = Translator::new().expect("client init");
 
-        let word = translator.translate("conserve").expect("word lookup");
-        assert!(matches!(word.output, TranslationOutput::WordCard(_)));
+            let word = translator.translate("conserve").await.expect("word lookup");
+            assert!(matches!(word.output, TranslationOutput::WordCard(_)));
 
-        let prose_zh = translator
-            .translate("Energy is strictly conserved.")
-            .expect("en->zh prose");
-        assert!(matches!(prose_zh.output, TranslationOutput::Text(_)));
+            let prose_zh = translator
+                .translate("Energy is strictly conserved.")
+                .await
+                .expect("en->zh prose");
+            assert!(matches!(prose_zh.output, TranslationOutput::Text(_)));
 
-        let prose_en = translator
-            .translate("极简浮窗翻译器。")
-            .expect("zh->en prose");
-        assert!(matches!(prose_en.output, TranslationOutput::Text(_)));
+            let prose_en = translator
+                .translate("极简浮窗翻译器。")
+                .await
+                .expect("zh->en prose");
+            assert!(matches!(prose_en.output, TranslationOutput::Text(_)));
+        });
     }
 }

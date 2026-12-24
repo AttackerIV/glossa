@@ -14,23 +14,44 @@ mod fallback;
 #[cfg(not(target_os = "linux"))]
 use fallback as imp;
 
-use crate::clipboard::{EchoGuard, SelectionSource};
+use crate::clipboard::{EchoGuard, SelectionSource, WatchEvent, WatchMode};
 use crate::theme::SystemTheme;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-/// Active **Clipboard Watch** handle that stops and cleans up platform resources on drop.
+/// Handle to a recently auto-cleared selection captured by the active watcher
+/// (preserves `--paste-once` for forwarded `--from-primary` triggers).
+#[derive(Clone, Default)]
+pub struct ClearedSelection {
+    inner: imp::ClearedSelection,
+}
+
+impl ClearedSelection {
+    /// Takes the recently auto-cleared selection once if still fresh.
+    pub fn take(&self) -> Option<String> {
+        self.inner.take()
+    }
+}
+
+/// Active live watch handle that stops and cleans up platform resources on drop.
 pub struct WatchHandle {
     inner: imp::WatchHandle,
 }
 
 impl WatchHandle {
-    /// Stops live clipboard watching and reaps any platform helper process.
+    /// Stops live watching and reaps any platform helper process.
     pub fn stop(&self) {
         self.inner.stop();
+    }
+
+    /// Returns a cloneable fallback handle for recently auto-cleared selections.
+    pub fn cleared_fallback(&self) -> ClearedSelection {
+        ClearedSelection {
+            inner: self.inner.cleared_fallback(),
+        }
     }
 }
 
@@ -44,24 +65,33 @@ pub fn load_system_theme() -> SystemTheme {
     imp::load_system_theme()
 }
 
+/// Returns `true` when the current platform/session supports live selection-to-translate.
+pub fn supports_selection_watch() -> bool {
+    imp::supports_selection_watch()
+}
+
 /// Reads the requested selection buffer once for a **One-Shot Trigger**.
 pub fn read_selection(source: SelectionSource) -> Option<String> {
     imp::read_selection(source)
 }
 
-/// Starts window-scoped live **Clipboard Watch** if supported by the current platform.
-pub fn start_clipboard_watch(
+/// Starts window-scoped live clipboard or selection watching if supported by the platform.
+pub fn start_watch(
+    mode: WatchMode,
     echo_guard: Arc<Mutex<EchoGuard>>,
     window_focused: Arc<AtomicBool>,
-    translate_initial_clipboard: bool,
-    on_text: Sender<String>,
+    latest_generation: Arc<AtomicU64>,
+    initial_trigger: Option<SelectionSource>,
+    on_event: Sender<WatchEvent>,
     wake: impl Fn() + Send + 'static,
 ) -> Option<WatchHandle> {
-    imp::start_clipboard_watch(
+    imp::start_watch(
+        mode,
         echo_guard,
         window_focused,
-        translate_initial_clipboard,
-        on_text,
+        latest_generation,
+        initial_trigger,
+        on_event,
         wake,
     )
     .map(|inner| WatchHandle { inner })

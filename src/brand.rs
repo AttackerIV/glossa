@@ -4,7 +4,10 @@
 //! All geometry is drawn directly through `cpui::Painter` with zero system font
 //! dependency for the brand mark, adapting dynamically to the active `cpui::Theme`.
 
-use cpui::{Color, ColorStop, FillRule, Font, GradientShape, Painter, Path, Rect, StrokeStyle};
+use cpui::{
+    Color, ColorStop, FillRule, Font, GradientShape, LineCap, LineJoin, Painter, Path, Rect,
+    StrokeStyle,
+};
 use std::f32::consts::TAU;
 
 /// Logical aspect ratio of the `glossa` 4.8° Book-Lift wordmark (`126 × 45`).
@@ -197,6 +200,50 @@ pub fn paint_input_slot(p: &mut Painter<'_>, visual: InputSlotVisual) {
         border_path.rounded_rect(box_rect, radius);
         p.stroke_path(&border_path, StrokeStyle::new(1.0), border_color);
     }
+}
+
+/// Paints the single-icon **Select** watch-mode glyph (Icon A: highlighted word
+/// block + serif I-beam text cursor) in pure vector `Path` geometry.
+///
+/// Off (`Copy` mode): quiet muted stroke.
+/// On (`Select` mode): crisp accent stroke with soft accent fill inside the word block.
+pub fn paint_select_mode_icon(p: &mut Painter<'_>, active: bool, muted_stroke: Color) {
+    let (w, h) = p.size();
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let s = (w / 16.0).min(h / 16.0);
+    let ox = (w - 16.0 * s) * 0.5;
+    let oy = (h - 16.0 * s) * 0.5;
+    let theme = *p.theme();
+    let stroke_color = if active { theme.accent } else { muted_stroke };
+    let stroke = StrokeStyle::new(1.35 * s)
+        .cap(LineCap::Round)
+        .join(LineJoin::Round);
+
+    // 1. Highlighted word pill on the left
+    let mut pill = Path::new();
+    pill.rounded_rect(
+        Rect::new(ox + 1.8 * s, oy + 4.8 * s, 7.8 * s, 6.4 * s),
+        1.6 * s,
+    );
+    if active {
+        p.fill_path(&pill, FillRule::NonZero, theme.accent.alpha(0.24));
+    }
+    p.stroke_path(&pill, stroke, stroke_color);
+
+    // 2. Inner word line + serif I-beam cursor on the right
+    let mut strokes = Path::new();
+    strokes
+        .move_to(ox + 4.0 * s, oy + 8.0 * s)
+        .line_to(ox + 7.4 * s, oy + 8.0 * s)
+        .move_to(ox + 11.6 * s, oy + 3.0 * s)
+        .line_to(ox + 14.4 * s, oy + 3.0 * s)
+        .move_to(ox + 11.6 * s, oy + 13.0 * s)
+        .line_to(ox + 14.4 * s, oy + 13.0 * s)
+        .move_to(ox + 13.0 * s, oy + 3.0 * s)
+        .line_to(ox + 13.0 * s, oy + 13.0 * s);
+    p.stroke_path(&strokes, stroke, stroke_color);
 }
 
 /// Paints a single-line prose **Incipit** with smooth right-edge alpha fade

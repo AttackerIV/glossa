@@ -1,7 +1,7 @@
 //! Fallback **Translation Engine**: Microsoft Edge direct endpoint.
 
 use super::{Direction, TranslateError};
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde::Deserialize;
 
 const ENDPOINT: &str = "https://edge.microsoft.com/translate/translatetext";
@@ -34,7 +34,7 @@ pub(crate) fn parse_response(body: &str) -> Result<String, TranslateError> {
 }
 
 /// Executes a direct zero-auth translation request against Microsoft Edge.
-pub(crate) fn translate(
+pub(crate) async fn translate(
     client: &Client,
     text: &str,
     direction: Direction,
@@ -49,6 +49,7 @@ pub(crate) fn translate(
         .query(&[("from", ""), ("to", target)])
         .json(&[text])
         .send()
+        .await
         .map_err(|err| TranslateError::Network(format!("Edge: {err}")))?;
 
     let status = response.status();
@@ -61,6 +62,7 @@ pub(crate) fn translate(
 
     let body = response
         .text()
+        .await
         .map_err(|err| TranslateError::Network(format!("Edge body: {err}")))?;
     parse_response(&body)
 }

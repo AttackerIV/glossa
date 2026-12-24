@@ -1,21 +1,27 @@
 //! Linux platform adapters: XDG paths, Wayland `wl-paste` clipboard watch, and
 //! progressive GTK4/GTK3 theme/font discovery.
 
-use crate::clipboard::{normalize_text, EchoGuard, SelectionSource, MAX_WATCH_CHARS};
+use crate::clipboard::{
+    normalize_text, run_trailing_debounce, DebounceInput, EchoGuard, SelectionSource, StartupSeed,
+    WatchEvent, WatchMode, MAX_WATCH_CHARS, SELECT_DEBOUNCE,
+};
 use crate::theme::{Rgb, SystemTheme};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Hard cap on a single clipboard frame read by `--frame-stdin` (64 KiB).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
+/// How long an unsettled selection auto-cleared by `--paste-once` remains
+/// recoverable for an explicit forwarded `--from-primary` request.
+const RECENT_CLEAR_TTL: Duration = Duration::from_secs(5);
 
 /// Resolves `$XDG_STATE_HOME/glossa/state.toml` per XDG Base Directory Specification.
 pub(super) fn state_file_path() -> Option<PathBuf> {
@@ -76,7 +82,20 @@ pub(super) fn load_system_theme() -> SystemTheme {
 /// Reads the Wayland clipboard or primary selection once via `wl-paste`,
 /// explicitly requesting UTF-8 text and capping reads at `MAX_FRAME_BYTES`.
 pub(super) fn read_selection(source: SelectionSource) -> Option<String> {
-    if !wayland_session() {
+    let stop = AtomicBool::new(false);
+    let child_slot = Arc::new(Mutex::new(None));
+    read_selection_cancellable(source, &stop, &child_slot)
+}
+
+/// Cancellable variant of [`read_selection`] whose spawned `wl-paste` child is
+/// tracked in `child_slot` so [`WatchHandle::stop`] immediately kills and reaps
+/// a slow or hung clipboard owner.
+fn read_selection_cancellable(
+    source: SelectionSource,
+    stop: &AtomicBool,
+    child_slot: &Arc<Mutex<Option<Child>>>,
+) -> Option<String> {
+    if !wayland_session() || stop.load(Ordering::Relaxed) {
         return None;
     }
     let mut cmd = Command::new("wl-paste");
@@ -91,7 +110,28 @@ pub(super) fn read_selection(source: SelectionSource) -> Option<String> {
         .spawn()
         .ok()?;
 
-    let mut stdout = child.stdout.take()?;
+    let mut stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    {
+        let Ok(mut slot) = child_slot.lock() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        *slot = Some(child);
+    }
+
     let mut buf = Vec::new();
     let read_ok = stdout
         .by_ref()
@@ -100,7 +140,12 @@ pub(super) fn read_selection(source: SelectionSource) -> Option<String> {
         .is_ok();
     drop(stdout);
 
-    if !read_ok || buf.len() > MAX_FRAME_BYTES {
+    let Some(mut child) = child_slot.lock().ok().and_then(|mut slot| slot.take()) else {
+        // Already killed and reaped by WatchHandle::stop().
+        return None;
+    };
+
+    if stop.load(Ordering::Relaxed) || !read_ok || buf.len() > MAX_FRAME_BYTES {
         let _ = child.kill();
         let _ = child.wait();
         return None;
@@ -131,16 +176,49 @@ pub(super) fn run_frame_stdin() -> io::Result<()> {
     frame_stream(io::stdin().lock(), io::stdout().lock(), state.as_deref())
 }
 
+/// Cloneable fallback slot for a `Select`-mode selection consumed and
+/// immediately auto-cleared by `wl-copy --primary --paste-once`.
+#[derive(Clone, Default)]
+pub(super) struct ClearedSelection {
+    slot: Arc<Mutex<Option<(String, Instant)>>>,
+}
+
+impl ClearedSelection {
+    pub(super) fn take(&self) -> Option<String> {
+        let mut guard = self.slot.lock().ok()?;
+        let (text, at) = guard.take()?;
+        (at.elapsed() <= RECENT_CLEAR_TTL).then_some(text)
+    }
+
+    fn record(&self, text: String) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = Some((text, Instant::now()));
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// Linux Wayland `wl-paste --watch` handle.
 pub(super) struct WatchHandle {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    recently_cleared: ClearedSelection,
 }
 
 impl WatchHandle {
     pub(super) fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        self.recently_cleared.clear();
         reap_child(&self.child);
+    }
+
+    pub(super) fn cleared_fallback(&self) -> ClearedSelection {
+        self.recently_cleared.clone()
     }
 }
 
@@ -150,53 +228,72 @@ impl Drop for WatchHandle {
     }
 }
 
-pub(super) fn start_clipboard_watch(
+pub(super) fn supports_selection_watch() -> bool {
+    wayland_session() && !watch_disabled()
+}
+
+pub(super) fn start_watch(
+    mode: WatchMode,
     echo_guard: Arc<Mutex<EchoGuard>>,
     window_focused: Arc<AtomicBool>,
-    translate_initial_clipboard: bool,
-    on_text: Sender<String>,
+    latest_generation: Arc<AtomicU64>,
+    initial_trigger: Option<SelectionSource>,
+    on_event: Sender<WatchEvent>,
     wake: impl Fn() + Send + 'static,
 ) -> Option<WatchHandle> {
     if !wayland_session() {
         crate::debug_log!("WAYLAND_DISPLAY unset; skipping Wayland clipboard watch");
         return None;
     }
-    let watch_disabled = matches!(
-        std::env::var("GLOSSA_NO_WATCH").ok().as_deref(),
-        Some("1" | "true")
-    );
-    if watch_disabled && !translate_initial_clipboard {
+    let disabled = watch_disabled();
+    let watched_source = mode.selection_source();
+    let trigger_same_source = initial_trigger == Some(watched_source);
+    if disabled && !trigger_same_source {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let recently_cleared = ClearedSelection::default();
 
     let stop_thread = Arc::clone(&stop);
     let child_thread = Arc::clone(&child_slot);
+    let cleared_thread = recently_cleared.clone();
     thread::Builder::new()
         .name("glossa-clipboard-watch".into())
         .spawn(move || {
-            // Read the pre-existing clipboard off the UI thread at most once:
-            // - Always seeds `EchoGuard` so `wl-paste --watch`'s synthetic startup dump
-            //   never overwrites an empty view or duplicates `--from-clipboard`.
-            // - For `--from-clipboard`, reuses the exact same read so `--paste-once`
-            //   selections are never consumed before translation.
-            if let Some(existing) = read_selection(SelectionSource::Clipboard) {
-                if let Ok(mut guard) = echo_guard.lock() {
-                    guard.seed_initial_clipboard(&existing);
-                }
-                if translate_initial_clipboard && on_text.send(existing).is_ok() {
-                    wake();
+            // Read the watched buffer off the UI thread at most once, tracked in
+            // `child_thread` so stopping the watcher cancels blocked clipboard owners:
+            // - Keeps the startup seed watcher-local so mode switches never interfere.
+            // - When the initial one-shot trigger targets the same buffer, reuses this
+            //   single read so `--paste-once` selections are never drained early.
+            let existing = read_selection_cancellable(watched_source, &stop_thread, &child_thread);
+            if stop_thread.load(Ordering::Acquire) {
+                return;
+            }
+            let mut startup_seed = StartupSeed::from_raw(existing.as_deref());
+            if trigger_same_source {
+                if let Some(text) = existing {
+                    let event = WatchEvent {
+                        text,
+                        seen_generation: None,
+                    };
+                    if on_event.send(event).is_ok() {
+                        wake();
+                    }
                 }
             }
 
-            if watch_disabled || stop_thread.load(Ordering::Relaxed) {
+            if disabled || stop_thread.load(Ordering::Acquire) {
                 return;
             }
 
-            let mut child = match Command::new("wl-paste")
+            let mut cmd = Command::new("wl-paste");
+            if mode.is_select() {
+                cmd.arg("--primary");
+            }
+            let mut child = match cmd
                 .args(["--type", "text/plain;charset=utf-8", "--watch"])
                 .arg(&exe)
                 .arg("--frame-stdin")
@@ -218,7 +315,7 @@ pub(super) fn start_clipboard_watch(
                 return;
             };
             if let Ok(mut slot) = child_thread.lock() {
-                if stop_thread.load(Ordering::Relaxed) {
+                if stop_thread.load(Ordering::Acquire) {
                     let _ = child.kill();
                     let _ = child.wait();
                     return;
@@ -227,20 +324,175 @@ pub(super) fn start_clipboard_watch(
             }
 
             let mut reader = BufReader::new(stdout);
-            while !stop_thread.load(Ordering::Relaxed) {
-                match read_frame(&mut reader) {
-                    Ok(Some(raw)) => {
-                        let focused = window_focused.load(Ordering::Relaxed);
-                        let accepted = echo_guard.lock().ok().and_then(|mut guard| {
-                            guard.accept_watch_event(&raw, focused, Instant::now())
+            if mode.is_select() {
+                // Select mode uses a 250ms trailing-edge debouncer so dragging across
+                // a sentence emits only the settled final selection, and invalidating
+                // events (clear / sensitive / oversize) cancel obsolete fragments.
+                let (debounce_tx, debounce_rx) = mpsc::channel::<DebounceInput>();
+                let stop_debounce = Arc::clone(&stop_thread);
+                let guard_debounce = Arc::clone(&echo_guard);
+                let gen_debounce = Arc::clone(&latest_generation);
+                let tx_debounce = on_event.clone();
+                let debounce_handle = thread::Builder::new()
+                    .name("glossa-select-debounce".into())
+                    .spawn(move || {
+                        run_trailing_debounce(debounce_rx, SELECT_DEBOUNCE, |raw, seen_gen| {
+                            if stop_debounce.load(Ordering::Acquire)
+                                || gen_debounce.load(Ordering::Relaxed) != seen_gen
+                            {
+                                return;
+                            }
+                            let accepted = guard_debounce.lock().ok().and_then(|mut guard| {
+                                if stop_debounce.load(Ordering::Acquire)
+                                    || gen_debounce.load(Ordering::Relaxed) != seen_gen
+                                {
+                                    return None;
+                                }
+                                guard.accept_watch_event(
+                                    WatchMode::Select,
+                                    &raw,
+                                    false,
+                                    Instant::now(),
+                                )
+                            });
+                            if let Some(text) = accepted {
+                                let event = WatchEvent {
+                                    text,
+                                    seen_generation: Some(seen_gen),
+                                };
+                                if !stop_debounce.load(Ordering::Acquire)
+                                    && gen_debounce.load(Ordering::Relaxed) == seen_gen
+                                    && tx_debounce.send(event).is_ok()
+                                {
+                                    wake();
+                                }
+                            }
                         });
-                        if let Some(text) = accepted {
-                            if on_text.send(text).is_ok() {
-                                wake();
+                    })
+                    .ok();
+
+                let mut pending_unsettled: Option<(String, Instant)> = None;
+                while !stop_thread.load(Ordering::Acquire) {
+                    match read_frame(&mut reader) {
+                        Ok(Some(WatchFrame::Clear)) => {
+                            if stop_thread.load(Ordering::Acquire) {
+                                break;
+                            }
+                            startup_seed.clear();
+                            if let Some((text, arrived)) = pending_unsettled.take() {
+                                if arrived.elapsed() <= SELECT_DEBOUNCE {
+                                    cleared_thread.record(text);
+                                }
+                            }
+                            if debounce_tx.send(DebounceInput::Cancel).is_err() {
+                                break;
                             }
                         }
+                        Ok(Some(WatchFrame::Reject)) => {
+                            if stop_thread.load(Ordering::Acquire) {
+                                break;
+                            }
+                            startup_seed.clear();
+                            pending_unsettled = None;
+                            cleared_thread.clear();
+                            if debounce_tx.send(DebounceInput::Cancel).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Some(WatchFrame::Text(raw))) => {
+                            if stop_thread.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let normalized = normalize_text(&raw);
+                            if normalized.is_empty() || normalized.chars().count() > MAX_WATCH_CHARS
+                            {
+                                pending_unsettled = None;
+                                cleared_thread.clear();
+                                if debounce_tx.send(DebounceInput::Cancel).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            // Check focus at arrival time so drags inside glossa never
+                            // enter the debouncer, while clicking glossa shortly after
+                            // selecting in another app does not drop the external selection.
+                            // Track `pending_unsettled` even when focused so an immediate
+                            // `Clear` from `wl-copy --primary --paste-once` remains
+                            // recoverable for an explicit forwarded `--from-primary`.
+                            if window_focused.load(Ordering::Relaxed) {
+                                if !startup_seed.consume_if_matches(&normalized) {
+                                    cleared_thread.clear();
+                                    pending_unsettled = Some((normalized, Instant::now()));
+                                }
+                                continue;
+                            }
+                            if startup_seed.take_and_matches(&normalized) {
+                                continue;
+                            }
+                            cleared_thread.clear();
+                            pending_unsettled = Some((normalized.clone(), Instant::now()));
+                            let generation = latest_generation.load(Ordering::Relaxed);
+                            if debounce_tx
+                                .send(DebounceInput::Text {
+                                    text: normalized,
+                                    generation,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
                     }
-                    Ok(None) | Err(_) => break,
+                }
+                drop(debounce_tx);
+                if let Some(handle) = debounce_handle {
+                    let _ = handle.join();
+                }
+            } else {
+                while !stop_thread.load(Ordering::Acquire) {
+                    match read_frame(&mut reader) {
+                        Ok(Some(WatchFrame::Clear | WatchFrame::Reject)) => {
+                            startup_seed.clear();
+                        }
+                        Ok(Some(WatchFrame::Text(raw))) => {
+                            if stop_thread.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let normalized = normalize_text(&raw);
+                            if normalized.is_empty() || normalized.chars().count() > MAX_WATCH_CHARS
+                            {
+                                continue;
+                            }
+                            if startup_seed.take_and_matches(&normalized) {
+                                continue;
+                            }
+                            let focused = window_focused.load(Ordering::Relaxed);
+                            let accepted = echo_guard.lock().ok().and_then(|mut guard| {
+                                if stop_thread.load(Ordering::Acquire) {
+                                    return None;
+                                }
+                                guard.accept_watch_event(
+                                    WatchMode::Copy,
+                                    &normalized,
+                                    focused,
+                                    Instant::now(),
+                                )
+                            });
+                            if let Some(text) = accepted {
+                                let event = WatchEvent {
+                                    text,
+                                    seen_generation: None,
+                                };
+                                if !stop_thread.load(Ordering::Acquire)
+                                    && on_event.send(event).is_ok()
+                                {
+                                    wake();
+                                }
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
                 }
             }
             reap_child(&child_thread);
@@ -250,7 +502,15 @@ pub(super) fn start_clipboard_watch(
     Some(WatchHandle {
         stop,
         child: child_slot,
+        recently_cleared,
     })
+}
+
+fn watch_disabled() -> bool {
+    matches!(
+        std::env::var("GLOSSA_NO_WATCH").ok().as_deref(),
+        Some("1" | "true")
+    )
 }
 
 fn wayland_session() -> bool {
@@ -266,27 +526,47 @@ fn reap_child(slot: &Arc<Mutex<Option<Child>>>) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WatchFrame {
+    Text(String),
+    Clear,
+    Reject,
+}
+
 fn frame_stream<R: Read, W: Write>(
     reader: R,
     mut writer: W,
     clipboard_state: Option<&str>,
 ) -> io::Result<()> {
-    if matches!(clipboard_state, Some("clear" | "nil" | "sensitive")) {
-        return Ok(());
+    match clipboard_state {
+        Some("clear" | "nil") => {
+            writeln!(writer, "C")?;
+            return writer.flush();
+        }
+        Some("sensitive") => {
+            writeln!(writer, "R")?;
+            return writer.flush();
+        }
+        _ => {}
     }
     let mut buf = Vec::new();
     reader
         .take((MAX_FRAME_BYTES + 1) as u64)
         .read_to_end(&mut buf)?;
-    if buf.is_empty() || buf.len() > MAX_FRAME_BYTES {
-        return Ok(());
+    if buf.is_empty() {
+        writeln!(writer, "C")?;
+        return writer.flush();
+    }
+    if buf.len() > MAX_FRAME_BYTES || std::str::from_utf8(&buf).is_err() {
+        writeln!(writer, "R")?;
+        return writer.flush();
     }
     writeln!(writer, "{}", buf.len())?;
     writer.write_all(&buf)?;
     writer.flush()
 }
 
-fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<WatchFrame>> {
     let mut len_line = String::new();
     loop {
         len_line.clear();
@@ -298,16 +578,25 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
         if trimmed.is_empty() {
             continue;
         }
+        if trimmed == "C" {
+            return Ok(Some(WatchFrame::Clear));
+        }
+        if trimmed == "R" || trimmed == "0" {
+            return Ok(Some(WatchFrame::Reject));
+        }
         let Ok(len) = trimmed.parse::<usize>() else {
             crate::debug_log!("ignoring invalid clipboard frame header: {trimmed}");
             continue;
         };
-        if len == 0 || len > MAX_FRAME_BYTES {
-            return Ok(Some(String::new()));
+        if len > MAX_FRAME_BYTES {
+            return Ok(Some(WatchFrame::Reject));
         }
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf)?;
-        return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        return match String::from_utf8(buf) {
+            Ok(text) => Ok(Some(WatchFrame::Text(text))),
+            Err(_) => Ok(Some(WatchFrame::Reject)),
+        };
     }
 }
 
@@ -458,29 +747,39 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn frame_round_trip_handles_utf8_and_skips_sensitive() {
+    fn frame_round_trip_handles_utf8_and_distinguishes_clear_from_reject() {
         let mut wire = Vec::new();
         frame_stream(Cursor::new("secret-pw"), &mut wire, Some("sensitive")).unwrap();
-        assert!(wire.is_empty());
+        assert!(!String::from_utf8_lossy(&wire).contains("secret-pw"));
 
         frame_stream(Cursor::new("cleared"), &mut wire, Some("clear")).unwrap();
-        assert!(wire.is_empty());
-
         frame_stream(Cursor::new("能量守恒\nhello"), &mut wire, None).unwrap();
         let mut reader = BufReader::new(Cursor::new(wire));
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(WatchFrame::Reject));
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(WatchFrame::Clear));
         assert_eq!(
-            read_frame(&mut reader).unwrap().as_deref(),
-            Some("能量守恒\nhello")
+            read_frame(&mut reader).unwrap(),
+            Some(WatchFrame::Text("能量守恒\nhello".into()))
         );
         assert_eq!(read_frame(&mut reader).unwrap(), None);
     }
 
     #[test]
-    fn frame_drops_oversized_payloads() {
+    fn frame_rejects_oversized_and_invalid_utf8_payloads() {
         let huge = vec![b'a'; MAX_FRAME_BYTES + 10];
         let mut wire = Vec::new();
         frame_stream(Cursor::new(huge), &mut wire, None).unwrap();
-        assert!(wire.is_empty());
+        frame_stream(
+            Cursor::new(&[0x89, b'P', b'N', b'G', 0xff][..]),
+            &mut wire,
+            None,
+        )
+        .unwrap();
+
+        let mut reader = BufReader::new(Cursor::new(wire));
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(WatchFrame::Reject));
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(WatchFrame::Reject));
+        assert_eq!(read_frame(&mut reader).unwrap(), None);
     }
 
     #[test]

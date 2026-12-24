@@ -3,6 +3,7 @@
 //! File location is resolved through [`crate::platform::state_file_path`] so
 //! users never manage a configuration file.
 
+use crate::clipboard::WatchMode;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -25,6 +26,7 @@ pub struct AppState {
     pub width: f32,
     pub height: f32,
     pub font_size: f32,
+    pub watch_mode: WatchMode,
 }
 
 impl Default for AppState {
@@ -33,6 +35,7 @@ impl Default for AppState {
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
             font_size: DEFAULT_FONT_SIZE,
+            watch_mode: WatchMode::Copy,
         }
     }
 }
@@ -59,7 +62,14 @@ impl AppState {
                 MAX_FONT_SIZE,
                 DEFAULT_FONT_SIZE,
             ),
+            watch_mode: self.watch_mode,
         }
+    }
+
+    /// Toggles between `Copy` and `Select` live watch modes and returns the new mode.
+    pub fn toggle_watch_mode(&mut self) -> WatchMode {
+        self.watch_mode = self.watch_mode.toggled();
+        self.watch_mode
     }
 
     /// Increases font size by one step, returning `true` if the value changed.
@@ -189,12 +199,27 @@ mod tests {
         let mut state = AppState::default();
         assert!(state.zoom_in());
         assert!(state.set_window_size(480.0, 560.0));
+        assert_eq!(state.toggle_watch_mode(), WatchMode::Select);
         state.save_to(&path).expect("save_to succeeds");
 
         let loaded = AppState::load_from(&path);
         assert_eq!(loaded.width, 480.0);
         assert_eq!(loaded.height, 560.0);
         assert_eq!(loaded.font_size, 17.0);
+        assert_eq!(loaded.watch_mode, WatchMode::Select);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_state_without_watch_mode_defaults_to_copy() {
+        let path = temp_state_path("legacy");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "width = 360.0\nheight = 440.0\nfont_size = 15.0\n").unwrap();
+
+        let loaded = AppState::load_from(&path);
+        assert_eq!(loaded.width, 360.0);
+        assert_eq!(loaded.watch_mode, WatchMode::Copy);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

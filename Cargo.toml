@@ -1,6 +1,6 @@
 [package]
 name = "glossa"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A marginal gloss for reading: zero-config English-Chinese lookup and translation"
 license = "MIT"
@@ -9,9 +9,11 @@ repository = "https://github.com/AttackerIV/glossa"
 [dependencies]
 cpui = "0.4.3"
 cpui-desktop = "0.4.3"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip", "socks"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "socks"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
 toml = "0.8"
 urlencoding = "2.1"
 

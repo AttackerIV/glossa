@@ -5,14 +5,13 @@
 //! LRU cache (**Negative Caching Suppression**).
 
 use super::card::{pos_title, WordBlock, WordCard};
-use reqwest::blocking::Client;
+use futures_util::future;
+use reqwest::Client;
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const YOUDAO_ENDPOINT: &str = "https://dict.youdao.com/jsonapi_s";
+const YOUDAO_ENDPOINT: &str = "https://dict.youdao.com/jsonapi";
 const FREEDICT_ENDPOINT: &str = "https://api.dictionaryapi.dev/api/v2/entries/en";
 
 /// Default capacity of the positive-only **Word Card** LRU cache.
@@ -76,78 +75,63 @@ pub(crate) struct DictPartial {
 
 /// Queries Youdao and Free Dictionary concurrently within `budget` and merges
 /// available results into a **Word Card**. Returns `None` if neither source yields
-/// dictionary definitions within budget.
-pub(crate) fn lookup_word(client: &Client, headword: &str, budget: Duration) -> Option<WordCard> {
-    let deadline = Instant::now() + budget;
-    let (tx, rx) = mpsc::channel::<(SourceKind, Option<DictPartial>)>();
-
-    let youdao_client = client.clone();
-    let youdao_word = headword.to_owned();
-    let youdao_tx = tx.clone();
-    thread::spawn(move || {
-        let res = fetch_youdao(&youdao_client, &youdao_word);
-        let _ = youdao_tx.send((SourceKind::Youdao, res));
-    });
-
-    let free_client = client.clone();
-    let free_word = headword.to_owned();
-    thread::spawn(move || {
-        let res = fetch_freedict(&free_client, &free_word);
-        let _ = tx.send((SourceKind::FreeDict, res));
-    });
-
-    let mut youdao: Option<DictPartial> = None;
-    let mut freedict: Option<DictPartial> = None;
-
-    for _ in 0..2 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match rx.recv_timeout(remaining) {
-            Ok((SourceKind::Youdao, result)) => youdao = result,
-            Ok((SourceKind::FreeDict, result)) => freedict = result,
-            Err(_) => break,
-        }
-    }
+/// dictionary definitions within budget. Dropping the future cancels both HTTP
+/// requests immediately.
+pub(crate) async fn lookup_word(
+    client: &Client,
+    headword: &str,
+    budget: Duration,
+) -> Option<WordCard> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let (youdao, freedict) = future::join(
+        async {
+            tokio::time::timeout_at(deadline, fetch_youdao(client, headword))
+                .await
+                .ok()
+                .flatten()
+        },
+        async {
+            tokio::time::timeout_at(deadline, fetch_freedict(client, headword))
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
 
     merge_partials(headword, youdao, freedict)
 }
 
-#[derive(Debug, Clone, Copy)]
-enum SourceKind {
-    Youdao,
-    FreeDict,
-}
-
-fn fetch_youdao(client: &Client, headword: &str) -> Option<DictPartial> {
+async fn fetch_youdao(client: &Client, headword: &str) -> Option<DictPartial> {
     let url = format!(
-        "{YOUDAO_ENDPOINT}?doctype=json&jsonversion=4&q={}&le=eng",
+        "{YOUDAO_ENDPOINT}?q={}&le=eng",
         urlencoding::encode(headword)
     );
     let response = client
         .get(url)
         .timeout(Duration::from_secs(2))
         .send()
+        .await
         .ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let body = response.text().ok()?;
-    parse_youdao(&body)
+    let body = response.text().await.ok()?;
+    parse_youdao(&body, headword)
 }
 
-fn fetch_freedict(client: &Client, headword: &str) -> Option<DictPartial> {
+async fn fetch_freedict(client: &Client, headword: &str) -> Option<DictPartial> {
     let url = format!("{FREEDICT_ENDPOINT}/{}", urlencoding::encode(headword));
     let response = client
         .get(url)
         .timeout(Duration::from_secs(2))
         .send()
+        .await
         .ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let body = response.text().ok()?;
+    let body = response.text().await.ok()?;
     parse_freedict(&body)
 }
 
@@ -211,26 +195,36 @@ pub(crate) fn merge_partials(
 
 #[derive(Debug, Deserialize)]
 struct YoudaoResponse {
+    input: Option<String>,
     ec: Option<YoudaoEc>,
     simple: Option<YoudaoSimple>,
 }
 
 #[derive(Debug, Deserialize)]
 struct YoudaoEc {
-    word: Option<YoudaoEcWord>,
+    word: Option<Vec<YoudaoEcWord>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct YoudaoEcWord {
     usphone: Option<String>,
     ukphone: Option<String>,
-    trs: Option<Vec<YoudaoTr>>,
+    trs: Option<Vec<YoudaoTrGroup>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct YoudaoTr {
-    pos: Option<String>,
-    tran: Option<String>,
+struct YoudaoTrGroup {
+    tr: Option<Vec<YoudaoTrItem>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YoudaoTrItem {
+    l: Option<YoudaoTrLine>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YoudaoTrLine {
+    i: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,10 +238,19 @@ struct YoudaoSimpleWord {
     ukphone: Option<String>,
 }
 
-/// Parses Youdao `jsonapi_s` English-Chinese (`ec`) payload.
-pub(crate) fn parse_youdao(body: &str) -> Option<DictPartial> {
+/// Parses Youdao `jsonapi` English-Chinese (`ec`) payload and requires the
+/// echoed `input` to match the queried headword exactly.
+pub(crate) fn parse_youdao(body: &str, headword: &str) -> Option<DictPartial> {
     let parsed: YoudaoResponse = serde_json::from_str(body).ok()?;
-    let ec_word = parsed.ec.and_then(|ec| ec.word);
+    let returned = non_empty(&parsed.input)?;
+    if returned != headword.trim() {
+        return None;
+    }
+
+    let ec_word = parsed
+        .ec
+        .and_then(|ec| ec.word)
+        .and_then(|mut words| words.drain(..).next());
     let simple_word = parsed
         .simple
         .and_then(|simple| simple.word)
@@ -261,27 +264,35 @@ pub(crate) fn parse_youdao(body: &str) -> Option<DictPartial> {
                 .as_ref()
                 .and_then(|w| non_empty(&w.usphone).or_else(|| non_empty(&w.ukphone)))
         });
-    let ipa = raw_ipa.map(format_ipa);
+    let ipa = raw_ipa
+        .as_deref()
+        .and_then(|s| s.split([';', '；']).map(str::trim).find(|p| !p.is_empty()))
+        .map(|p| format_ipa(p.to_owned()));
 
     let mut blocks = Vec::new();
-    if let Some(trs) = ec_word.and_then(|w| w.trs) {
-        for tr in trs {
-            let Some(tran) = non_empty(&tr.tran) else {
-                continue;
-            };
-            let pos = non_empty(&tr.pos).unwrap_or_else(|| "Note".to_owned());
-            let zh: Vec<String> = tran
-                .split(['；', ';'])
-                .map(|part| part.trim())
-                .filter(|part| !part.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            if !zh.is_empty() {
-                blocks.push(WordBlock {
-                    pos,
-                    zh,
-                    en: Vec::new(),
-                });
+    if let Some(groups) = ec_word.and_then(|w| w.trs) {
+        for group in groups {
+            for item in group.tr.unwrap_or_default() {
+                for line in item.l.and_then(|l| l.i).unwrap_or_default() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let (pos, tran) = split_pos_and_tran(trimmed);
+                    let zh: Vec<String> = tran
+                        .split(['；', ';'])
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    if !zh.is_empty() {
+                        blocks.push(WordBlock {
+                            pos: pos.to_owned(),
+                            zh,
+                            en: Vec::new(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -291,6 +302,21 @@ pub(crate) fn parse_youdao(body: &str) -> Option<DictPartial> {
     }
 
     Some(DictPartial { ipa, blocks })
+}
+
+fn split_pos_and_tran(line: &str) -> (&str, &str) {
+    if let Some((first, rest)) = line.split_once(char::is_whitespace) {
+        if let Some(stem) = first.strip_suffix('.') {
+            if !stem.is_empty() && stem.len() <= 7 && stem.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    return (first, rest);
+                }
+            }
+        }
+    }
+    ("Note", line)
 }
 
 #[derive(Debug, Deserialize)]
@@ -381,14 +407,15 @@ mod tests {
     #[test]
     fn parses_youdao_and_merges_with_freedict() {
         let youdao_json = r#"{
+            "input": "conserve",
             "ec": {
-                "word": {
-                    "usphone": "kənˈsɜːrv",
+                "word": [{
+                    "usphone": "kənˈsɜːrv; ˈkɑːnsɜːrv",
                     "trs": [
-                        {"pos": "v.", "tran": "保护，保存；使守恒"},
-                        {"pos": "n.", "tran": "蜜饯；果脯"}
+                        {"tr": [{"l": {"i": ["v. 保护，保存；使守恒"]}}]},
+                        {"tr": [{"l": {"i": ["n. 蜜饯；果脯"]}}]}
                     ]
-                }
+                }]
             }
         }"#;
         let freedict_json = r#"[{
@@ -410,7 +437,7 @@ mod tests {
             ]
         }]"#;
 
-        let youdao = parse_youdao(youdao_json).expect("youdao parsed");
+        let youdao = parse_youdao(youdao_json, "conserve").expect("youdao parsed");
         let freedict = parse_freedict(freedict_json).expect("freedict parsed");
         let card = merge_partials("conserve", Some(youdao), Some(freedict)).expect("merged card");
 
@@ -426,9 +453,31 @@ mod tests {
     }
 
     #[test]
+    fn youdao_rejects_mismatched_missing_or_wrong_case_input() {
+        let decoy_json = r#"{
+            "input": "vane",
+            "ec": {
+                "word": [{
+                    "usphone": "veɪn",
+                    "trs": [{"tr": [{"l": {"i": ["n. 叶片"]}}]}]
+                }]
+            }
+        }"#;
+        assert!(parse_youdao(decoy_json, "importance").is_none());
+
+        let missing_input =
+            r#"{"ec":{"word":[{"usphone":"rʌn","trs":[{"tr":[{"l":{"i":["v. 跑"]}}]}]}]}}"#;
+        assert!(parse_youdao(missing_input, "run").is_none());
+
+        let wrong_case = r#"{"input":"us","ec":{"word":[{"usphone":"ʌs","trs":[{"tr":[{"l":{"i":["pron. 我们"]}}]}]}]}}"#;
+        assert!(parse_youdao(wrong_case, "US").is_none());
+    }
+
+    #[test]
     fn merge_succeeds_when_only_one_source_responds() {
         let youdao = parse_youdao(
-            r#"{"ec":{"word":{"ukphone":"rʌn","trs":[{"pos":"v.","tran":"跑；运行"}]}}}"#,
+            r#"{"input":"run","ec":{"word":[{"ukphone":"rʌn","trs":[{"tr":[{"l":{"i":["v. 跑；运行"]}}]}]}]}}"#,
+            "run",
         );
         let card = merge_partials("run", youdao, None).expect("youdao-only card");
         assert_eq!(card.ipa.as_deref(), Some("/rʌn/"));

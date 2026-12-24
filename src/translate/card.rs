@@ -33,7 +33,7 @@ impl WordCard {
         }
         for block in &self.blocks {
             out.push_str("\n\n");
-            out.push_str(&format!("▸ {}", pos_title(&block.pos)));
+            out.push_str(&pos_title(&block.pos));
             if let Some(joined) = join_zh(&block.zh) {
                 out.push('\n');
                 out.push_str(WORD_INDENT);
@@ -127,7 +127,7 @@ mod tests {
         let rendered = card.render_plain();
         assert_eq!(
             rendered,
-            "conserve  /kənˈsɜːrv/\n\n▸ Verb\n  保护 · 保存\n  1. protect from harm"
+            "conserve  /kənˈsɜːrv/\n\nVerb\n  保护 · 保存\n  1. protect from harm"
         );
     }
 }

@@ -5,16 +5,18 @@
 //! input dock, and lifecycle hooks.
 
 use crate::brand::{
-    paint_incipit, paint_input_slot, paint_status_dot, paint_wordmark, DotPhase, InputSlotVisual,
-    FOCUS_RIPPLE_SECS, INPUT_RIPPLE_BLEED, SETTLE_BLOOM_SECS, WORDMARK_HEIGHT, WORDMARK_WIDTH,
+    paint_incipit, paint_input_slot, paint_select_mode_icon, paint_status_dot, paint_wordmark,
+    DotPhase, InputSlotVisual, FOCUS_RIPPLE_SECS, INPUT_RIPPLE_BLEED, SETTLE_BLOOM_SECS,
+    WORDMARK_HEIGHT, WORDMARK_WIDTH,
 };
 use cpui::{
     App, AppControl, Color, CursorIcon, Font, FontSpec, IconName, Key, Options, Shortcut, Sizing,
     Style, Theme, Ui, Waker, Window,
 };
 use cpui_desktop::SingleInstance;
+use futures_util::{pin_mut, select_biased, FutureExt};
 use glossa::cli::{parse_args, CliAction, LaunchRequest};
-use glossa::clipboard::{EchoGuard, SelectionSource};
+use glossa::clipboard::{EchoGuard, SelectionSource, WatchEvent, WatchMode};
 use glossa::platform::{self, WatchHandle};
 use glossa::state::{AppState, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use glossa::theme::{Rgb, SystemTheme};
@@ -27,11 +29,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 pub const APP_ID: &str = "io.github.attackeriv.glossa";
 const WINDOW_TITLE: &str = "GLOSSA";
 const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 const INCIPIT_MAX_CHARS: usize = 160;
+const MIN_NETWORK_INTERVAL: Duration = Duration::from_millis(100);
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusKind {
@@ -52,8 +57,13 @@ impl StatusKind {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TranslationJob {
+    generation: u64,
+    text: String,
+}
+
 enum WorkerUpdate {
-    Working(u64),
     Done(u64, String, TranslationResult),
     Failed(u64, String),
 }
@@ -171,6 +181,34 @@ fn ghost_icon_button(ui: &mut Ui<'_>, icon: IconName, alpha: f32, disabled: bool
     !disabled && resp.clicked()
 }
 
+/// Renders the bottom-dock single-icon `Select` live-capture toggle (Icon A).
+/// Returns `(clicked, hovered)`.
+fn select_mode_button(ui: &mut Ui<'_>, active: bool, alpha: f32) -> (bool, bool) {
+    let theme = ui.theme();
+    let muted_stroke = theme.muted_foreground.alpha(alpha);
+    let mut style = Style::row().w(24).h(24).center().rounded(5);
+    if active {
+        style = style.bg(theme.accent.alpha(0.11));
+    }
+    let hover_bg = if active {
+        theme.accent.alpha(0.17)
+    } else {
+        theme.muted
+    };
+    let ((), resp) = ui
+        .container(style)
+        .hover(|s| s.bg(hover_bg))
+        .children_with_response(|ui| {
+            ui.canvas(14.0, 14.0)
+                .pointer_events_none()
+                .paint(|p| paint_select_mode_icon(p, active, muted_stroke));
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    (resp.clicked(), resp.hovered())
+}
+
 /// Collapses whitespace into a single clean line for the prose **Incipit**.
 fn format_incipit(raw: &str) -> String {
     let mut out = String::new();
@@ -227,13 +265,16 @@ pub struct GlossaApp {
     window_focused: Arc<AtomicBool>,
     echo_guard: Arc<Mutex<EchoGuard>>,
     latest_generation: Arc<AtomicU64>,
-    worker_tx: Sender<(u64, String)>,
+    worker_tx: Option<watch::Sender<Option<TranslationJob>>>,
+    worker_handle: Option<thread::JoinHandle<()>>,
     worker_rx: Receiver<WorkerUpdate>,
     worker_waker: Arc<Mutex<Option<Waker>>>,
-    watch_rx: Receiver<String>,
-    watch_tx: Sender<String>,
+    trigger_rx: Receiver<String>,
+    trigger_tx: Sender<String>,
+    watch_rx: Option<Receiver<WatchEvent>>,
     watch_started: bool,
     watch_handle: Option<WatchHandle>,
+    supports_select: bool,
     initial_request: Option<LaunchRequest>,
 }
 
@@ -244,19 +285,19 @@ impl GlossaApp {
         initial_request: LaunchRequest,
     ) -> Result<Self, String> {
         let translator = Translator::new().map_err(|err| err.to_string())?;
-        let (worker_tx, work_rx) = mpsc::channel::<(u64, String)>();
+        let (worker_tx, work_rx) = watch::channel::<Option<TranslationJob>>(None);
         let (result_tx, worker_rx) = mpsc::channel::<WorkerUpdate>();
-        let (watch_tx, watch_rx) = mpsc::channel::<String>();
+        let (trigger_tx, trigger_rx) = mpsc::channel::<String>();
         let latest_generation = Arc::new(AtomicU64::new(0));
         let worker_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
 
-        spawn_worker(
+        let worker_handle = spawn_worker(
             translator,
             work_rx,
             result_tx,
             Arc::clone(&latest_generation),
             Arc::clone(&worker_waker),
-        );
+        )?;
 
         let initial_request = match initial_request {
             LaunchRequest::Open => None,
@@ -279,15 +320,67 @@ impl GlossaApp {
             window_focused: Arc::new(AtomicBool::new(true)),
             echo_guard: Arc::new(Mutex::new(EchoGuard::new())),
             latest_generation,
-            worker_tx,
+            worker_tx: Some(worker_tx),
+            worker_handle: Some(worker_handle),
             worker_rx,
             worker_waker,
-            watch_rx,
-            watch_tx,
+            trigger_rx,
+            trigger_tx,
+            watch_rx: None,
             watch_started: false,
             watch_handle: None,
+            supports_select: platform::supports_selection_watch(),
             initial_request,
         })
+    }
+
+    fn effective_watch_mode(&self) -> WatchMode {
+        if self.supports_select {
+            self.state.watch_mode
+        } else {
+            WatchMode::Copy
+        }
+    }
+
+    /// Replaces any active watcher with a fresh mode-scoped channel and handle.
+    /// Dropping the previous receiver guarantees a stopped watcher can never
+    /// deliver late text after a mode switch.
+    fn start_watcher(&mut self, waker: Waker, initial_trigger: Option<SelectionSource>) {
+        if let Some(handle) = self.watch_handle.take() {
+            handle.stop();
+        }
+        self.watch_rx = None;
+
+        let (watch_tx, watch_rx) = mpsc::channel::<WatchEvent>();
+        self.watch_handle = platform::start_watch(
+            self.effective_watch_mode(),
+            Arc::clone(&self.echo_guard),
+            Arc::clone(&self.window_focused),
+            Arc::clone(&self.latest_generation),
+            initial_trigger,
+            watch_tx,
+            move || waker.wake(),
+        );
+        if self.watch_handle.is_some() {
+            self.watch_rx = Some(watch_rx);
+        }
+    }
+
+    fn toggle_watch_mode(&mut self) {
+        if !self.supports_select {
+            return;
+        }
+        self.state.toggle_watch_mode();
+        self.state.save();
+        let waker = self.worker_waker.lock().ok().and_then(|slot| slot.clone());
+        if let Some(waker) = waker {
+            self.start_watcher(waker, None);
+        } else {
+            if let Some(handle) = self.watch_handle.take() {
+                handle.stop();
+            }
+            self.watch_rx = None;
+        }
     }
 
     fn set_status(&mut self, next: StatusKind) {
@@ -303,9 +396,18 @@ impl GlossaApp {
             return;
         }
         let gen = self.latest_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.set_status(StatusKind::Working);
         self.copied_until = None;
-        let _ = self.worker_tx.send((gen, trimmed.to_owned()));
+        let job = TranslationJob {
+            generation: gen,
+            text: trimmed.to_owned(),
+        };
+        match &self.worker_tx {
+            Some(tx) if tx.send(Some(job)).is_ok() => self.set_status(StatusKind::Working),
+            _ => {
+                self.content = DisplayContent::Error("translation worker stopped".to_owned());
+                self.set_status(StatusKind::Failed);
+            }
+        }
     }
 
     fn dispatch_launch_request(&mut self, request: LaunchRequest) {
@@ -320,12 +422,27 @@ impl GlossaApp {
     /// Reads the requested selection off the UI thread so a slow clipboard owner
     /// never blocks window rendering or input handling.
     fn spawn_selection_read(&self, source: SelectionSource) {
-        let tx = self.watch_tx.clone();
+        let tx = self.trigger_tx.clone();
         let waker_slot = Arc::clone(&self.worker_waker);
+        let fallback =
+            if source == SelectionSource::Primary && self.effective_watch_mode().is_select() {
+                self.watch_handle
+                    .as_ref()
+                    .map(WatchHandle::cleared_fallback)
+            } else {
+                None
+            };
         let _ = thread::Builder::new()
             .name("glossa-selection-read".into())
             .spawn(move || {
-                if let Some(text) = platform::read_selection(source) {
+                let text = platform::read_selection(source).or_else(|| {
+                    let slot = fallback?;
+                    slot.take().or_else(|| {
+                        thread::sleep(Duration::from_millis(25));
+                        slot.take()
+                    })
+                });
+                if let Some(text) = text {
                     if tx.send(text).is_ok() {
                         wake(&waker_slot);
                     }
@@ -334,16 +451,28 @@ impl GlossaApp {
     }
 
     fn drain_background_events(&mut self) {
-        while let Ok(text) = self.watch_rx.try_recv() {
+        while let Ok(text) = self.trigger_rx.try_recv() {
             self.enqueue_translation(text);
+        }
+        let mut pending_watch = Vec::new();
+        if let Some(rx) = &self.watch_rx {
+            while let Ok(event) = rx.try_recv() {
+                pending_watch.push(event);
+            }
+        }
+        let batch_gen = self.latest_generation.load(Ordering::Relaxed);
+        let latest_watch = pending_watch.into_iter().rev().find(|event| {
+            event
+                .seen_generation
+                .is_none_or(|seen_gen| seen_gen == batch_gen)
+        });
+        if let Some(event) = latest_watch {
+            self.enqueue_translation(event.text);
         }
 
         let current_gen = self.latest_generation.load(Ordering::Relaxed);
         while let Ok(update) = self.worker_rx.try_recv() {
             match update {
-                WorkerUpdate::Working(gen) if gen == current_gen => {
-                    self.set_status(StatusKind::Working);
-                }
                 WorkerUpdate::Done(gen, query, result) if gen == current_gen => {
                     let plain = result.output.plain_text();
                     if let Ok(mut guard) = self.echo_guard.lock() {
@@ -406,6 +535,13 @@ impl GlossaApp {
         if let Some(handle) = self.watch_handle.take() {
             handle.stop();
         }
+        self.watch_rx = None;
+        // Drop the sole job sender so the async worker cancels any in-flight
+        // HTTP request and exits cleanly before joining.
+        drop(self.worker_tx.take());
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -427,19 +563,19 @@ impl App for GlossaApp {
 
         if !self.watch_started {
             self.watch_started = true;
-            let translate_initial_clipboard =
-                matches!(self.initial_request, Some(LaunchRequest::FromClipboard));
-            if translate_initial_clipboard {
-                self.initial_request = None;
-            }
-            let watch_waker = waker.clone();
-            self.watch_handle = platform::start_clipboard_watch(
-                Arc::clone(&self.echo_guard),
-                Arc::clone(&self.window_focused),
-                translate_initial_clipboard,
-                self.watch_tx.clone(),
-                move || watch_waker.wake(),
-            );
+            let mode = self.effective_watch_mode();
+            let initial_trigger = match self.initial_request {
+                Some(LaunchRequest::FromClipboard) if mode == WatchMode::Copy => {
+                    self.initial_request = None;
+                    Some(SelectionSource::Clipboard)
+                }
+                Some(LaunchRequest::FromPrimary) if mode == WatchMode::Select => {
+                    self.initial_request = None;
+                    Some(SelectionSource::Primary)
+                }
+                _ => None,
+            };
+            self.start_watcher(waker.clone(), initial_trigger);
         }
 
         if let Some(initial) = self.initial_request.take() {
@@ -538,8 +674,11 @@ impl App for GlossaApp {
             .store(ui.window_focused(), Ordering::Relaxed);
 
         let has_copyable = matches!(self.content, DisplayContent::Result { .. });
+        let is_select_mode = self.effective_watch_mode().is_select();
+        let select_alpha = 0.42 + 0.58 * slot_reveal;
         let mut close_requested = false;
         let mut submit_text: Option<String> = None;
+        let mut toggle_select_clicked = false;
         let mut copy_clicked = false;
         let mut next_hdr_hovered = false;
         let mut next_dock_hovered = false;
@@ -574,9 +713,14 @@ impl App for GlossaApp {
                     .h_fill()
                     .children(|ui| match &self.content {
                         DisplayContent::Empty => {
+                            let empty_prompt = if is_select_mode {
+                                "Type or Select"
+                            } else {
+                                "Type or Copy"
+                            };
                             ui.container(Style::column().w_fill().h_fill().center().gap(10))
                                 .children(|ui| {
-                                    ui.text("Type or Copy")
+                                    ui.text(empty_prompt)
                                         .text_size(font_size)
                                         .text_color(theme.muted_foreground.alpha(0.86));
 
@@ -620,23 +764,35 @@ impl App for GlossaApp {
                             TranslationOutput::WordCard(card) => {
                                 ui.column().w_fill().gap(10).children(|ui| {
                                     // Headword + frameless Phonemic Transcription (/…/).
+                                    // CPUI's `flex_wrap()` falls back to top alignment for
+                                    // `Align::Baseline`, so use a non-wrapping baseline row when
+                                    // the pair fits and stack cleanly on narrow windows.
+                                    let head_size = font_size + 4.0;
+                                    let ipa_size = (font_size - 2.5).max(10.5);
+                                    let approx_row_w = card.ipa.as_ref().map_or(0.0, |ipa| {
+                                        card.headword.chars().count() as f32 * head_size * 0.62
+                                            + ipa.chars().count() as f32 * ipa_size * 0.65
+                                            + 12.0
+                                    });
+                                    let stack_headword = card.ipa.is_some()
+                                        && win_w > 0.0
+                                        && approx_row_w > (win_w - 28.0);
+
                                     ui.column().w_fill().gap(8).children(|ui| {
-                                        ui.container(
-                                            Style::row()
-                                                .w_fill()
-                                                .items_baseline()
-                                                .flex_wrap()
-                                                .gap(8),
-                                        )
-                                        .children(|ui| {
+                                        let head_style = if stack_headword {
+                                            Style::column().w_fill().gap(2)
+                                        } else {
+                                            Style::row().w_fill().items_baseline().gap(8)
+                                        };
+                                        ui.container(head_style).children(|ui| {
                                             ui.text(&card.headword)
-                                                .text_size(font_size + 4.0)
+                                                .text_size(head_size)
                                                 .font_bold()
                                                 .selectable();
                                             if let Some(ipa) = &card.ipa {
                                                 ui.text(ipa)
                                                     .mono()
-                                                    .text_size((font_size - 2.5).max(10.5))
+                                                    .text_size(ipa_size)
                                                     .text_color(theme.muted_foreground.alpha(0.84))
                                                     .selectable();
                                             }
@@ -734,9 +890,9 @@ impl App for GlossaApp {
                         },
                     });
 
-                // 3. Whisper-quiet bottom dock: [animated dot] [blank slot + click ripple] [ghost copy]
+                // 3. Whisper-quiet bottom dock: [dot] [blank slot] [optional select toggle] [copy]
                 let ((), dock_resp) = ui
-                    .container(Style::row().w_fill().gap(6).items_center())
+                    .container(Style::row().w_fill().gap(5).items_center())
                     .children_with_response(|ui| {
                         ui.canvas(16, 16)
                             .pointer_events_none()
@@ -779,6 +935,17 @@ impl App for GlossaApp {
                             next_dock_hovered = true;
                         }
 
+                        if self.supports_select {
+                            let (clicked, hovered) =
+                                select_mode_button(ui, is_select_mode, select_alpha);
+                            if hovered {
+                                next_dock_hovered = true;
+                            }
+                            if clicked {
+                                toggle_select_clicked = true;
+                            }
+                        }
+
                         let copy_icon = if copy_active {
                             IconName::Check
                         } else {
@@ -800,6 +967,10 @@ impl App for GlossaApp {
         self.hdr_hovered = next_hdr_hovered;
         self.dock_hovered = next_dock_hovered;
         self.input_focused = next_input_focused;
+
+        if toggle_select_clicked {
+            self.toggle_watch_mode();
+        }
 
         if let Some(text) = submit_text {
             self.enqueue_translation(text);
@@ -823,49 +994,131 @@ impl App for GlossaApp {
 }
 
 fn spawn_worker(
-    translator: Translator,
-    rx: Receiver<(u64, String)>,
+    mut translator: Translator,
+    mut job_rx: watch::Receiver<Option<TranslationJob>>,
     tx: Sender<WorkerUpdate>,
     latest_generation: Arc<AtomicU64>,
     waker_slot: Arc<Mutex<Option<Waker>>>,
-) {
-    let _ = thread::Builder::new()
+) -> Result<thread::JoinHandle<()>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("async runtime init failed: {err}"))?;
+
+    thread::Builder::new()
         .name("glossa-worker".into())
         .spawn(move || {
-            while let Ok((mut gen, mut text)) = rx.recv() {
-                // Drain queued jobs and keep only the latest request (Latest-Wins).
-                while let Ok((next_gen, next_text)) = rx.try_recv() {
-                    gen = next_gen;
-                    text = next_text;
-                }
+            rt.block_on(async move {
+                let mut pending: Option<TranslationJob> = None;
+                let mut last_network_start: Option<Instant> = None;
 
-                if gen != latest_generation.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let _ = tx.send(WorkerUpdate::Working(gen));
-                wake(&waker_slot);
+                loop {
+                    let job = match pending.take() {
+                        Some(job) => job,
+                        None => {
+                            if job_rx.changed().await.is_err() {
+                                break;
+                            }
+                            match job_rx.borrow_and_update().clone() {
+                                Some(job) => job,
+                                None => continue,
+                            }
+                        }
+                    };
 
-                let update = match translator.translate(&text) {
-                    Ok(result) => {
-                        glossa::debug_log!(
-                            "translated via {}: {} chars",
-                            result.source.status_label(),
-                            result.output.plain_text().chars().count()
-                        );
-                        WorkerUpdate::Done(gen, text, result)
+                    if job.generation != latest_generation.load(Ordering::Relaxed) {
+                        continue;
                     }
-                    Err(err) => {
-                        glossa::debug_log!("translation failed: {err}");
-                        WorkerUpdate::Failed(gen, err.to_string())
-                    }
-                };
 
-                if gen == latest_generation.load(Ordering::Relaxed) {
-                    let _ = tx.send(update);
-                    wake(&waker_slot);
+                    // Cache hits return immediately without pacing or network I/O.
+                    if let Some(result) = translator.cached_word(&job.text) {
+                        if job.generation == latest_generation.load(Ordering::Relaxed) {
+                            let _ = tx.send(WorkerUpdate::Done(job.generation, job.text, result));
+                            wake(&waker_slot);
+                        }
+                        continue;
+                    }
+
+                    // Cancellable 100ms minimum interval between uncached network starts
+                    // so rapid Copy bursts cannot flood upstream endpoints while a newer
+                    // superseding job still overrides immediately.
+                    if let Some(prev) = last_network_start {
+                        let elapsed = prev.elapsed();
+                        if elapsed < MIN_NETWORK_INTERVAL {
+                            let wait_res = {
+                                let wait =
+                                    tokio::time::sleep(MIN_NETWORK_INTERVAL - elapsed).fuse();
+                                let changed = job_rx.changed().fuse();
+                                pin_mut!(wait, changed);
+                                select_biased! {
+                                    res = changed => Some(res),
+                                    _ = wait => None,
+                                }
+                            };
+                            if let Some(res) = wait_res {
+                                if res.is_err() {
+                                    break;
+                                }
+                                pending = job_rx.borrow_and_update().clone();
+                                continue;
+                            }
+                        }
+                    }
+
+                    last_network_start = Some(Instant::now());
+                    enum RaceOutcome {
+                        Completed(Result<TranslationResult, glossa::translate::TranslateError>),
+                        Changed,
+                        Closed,
+                    }
+                    let race = {
+                        let work = translator.translate(&job.text).fuse();
+                        let changed = job_rx.changed().fuse();
+                        pin_mut!(work, changed);
+                        select_biased! {
+                            res = changed => {
+                                if res.is_err() {
+                                    RaceOutcome::Closed
+                                } else {
+                                    RaceOutcome::Changed
+                                }
+                            }
+                            res = work => RaceOutcome::Completed(res),
+                        }
+                    };
+                    let outcome = match race {
+                        RaceOutcome::Closed => break,
+                        RaceOutcome::Changed => {
+                            pending = job_rx.borrow_and_update().clone();
+                            continue;
+                        }
+                        RaceOutcome::Completed(res) => res,
+                    };
+
+                    if job.generation == latest_generation.load(Ordering::Relaxed) {
+                        let update = match outcome {
+                            Ok(result) => {
+                                glossa::debug_log!(
+                                    "translated via {}: {} chars",
+                                    result.source.status_label(),
+                                    result.output.plain_text().chars().count()
+                                );
+                                WorkerUpdate::Done(job.generation, job.text, result)
+                            }
+                            Err(err) => {
+                                glossa::debug_log!("translation failed: {err}");
+                                WorkerUpdate::Failed(job.generation, err.to_string())
+                            }
+                        };
+                        let _ = tx.send(update);
+                        wake(&waker_slot);
+                    }
                 }
-            }
-        });
+                drop(translator);
+            });
+            rt.shutdown_timeout(WORKER_SHUTDOWN_TIMEOUT);
+        })
+        .map_err(|err| format!("failed to spawn translation worker: {err}"))
 }
 
 fn wake(slot: &Arc<Mutex<Option<Waker>>>) {

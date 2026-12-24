@@ -1,11 +1,23 @@
-//! Primary **Translation Engine**: Bilibili `Index-Translate-35B-A3B`.
+//! Primary **Translation Engine**: Bilibili `Index-Translate-9B`.
 
 use super::{Direction, TranslateError};
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 const ENDPOINT: &str = "https://index-translate.bilibili.com/v1/chat/completions";
-const MODEL: &str = "Index-Translate-35B-A3B";
+const MODEL: &str = "Index-Translate-9B";
+
+/// Scales the per-request timeout by input length so short lookups fail over
+/// fast while longer non-streaming paragraphs have enough time to finish.
+pub(crate) fn request_timeout(char_count: usize) -> Duration {
+    match char_count {
+        0..=120 => Duration::from_millis(2500),
+        121..=500 => Duration::from_millis(4500),
+        501..=1500 => Duration::from_secs(8),
+        _ => Duration::from_secs(12),
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct ChatRequest<'a> {
@@ -42,7 +54,7 @@ struct ChatChoiceMessage {
     content: Option<String>,
 }
 
-/// Builds the upstream direct-translation prompt for `Index-Translate-35B-A3B`.
+/// Builds the upstream direct-translation prompt for `Index-Translate-9B`.
 pub(crate) fn build_prompt(text: &str, direction: Direction) -> String {
     match direction {
         Direction::ToSimplifiedChinese => {
@@ -69,7 +81,7 @@ pub(crate) fn parse_response(body: &str) -> Result<String, TranslateError> {
 }
 
 /// Executes a non-streaming translation request against Bilibili `Index-Translate`.
-pub(crate) fn translate(
+pub(crate) async fn translate(
     client: &Client,
     text: &str,
     direction: Direction,
@@ -89,8 +101,10 @@ pub(crate) fn translate(
 
     let response = client
         .post(ENDPOINT)
+        .timeout(request_timeout(text.chars().count()))
         .json(&payload)
         .send()
+        .await
         .map_err(|err| TranslateError::Network(format!("Index: {err}")))?;
 
     let status = response.status();
@@ -103,6 +117,7 @@ pub(crate) fn translate(
 
     let body = response
         .text()
+        .await
         .map_err(|err| TranslateError::Network(format!("Index body: {err}")))?;
     parse_response(&body)
 }
@@ -116,6 +131,15 @@ mod tests {
         let json =
             r#"{"choices":[{"message":{"role":"assistant","content":"  能量严格守恒。 \n"}}]}"#;
         assert_eq!(parse_response(json).unwrap(), "能量严格守恒。");
+    }
+
+    #[test]
+    fn scales_timeout_by_input_length() {
+        assert_eq!(request_timeout(20), Duration::from_millis(2500));
+        assert_eq!(request_timeout(120), Duration::from_millis(2500));
+        assert_eq!(request_timeout(250), Duration::from_millis(4500));
+        assert_eq!(request_timeout(1000), Duration::from_secs(8));
+        assert_eq!(request_timeout(2500), Duration::from_secs(12));
     }
 
     #[test]
