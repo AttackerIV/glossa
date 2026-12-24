@@ -22,7 +22,9 @@ use fallback as imp;
 mod windows_logic;
 
 use crate::cli::LaunchRequest;
-use crate::clipboard::{EchoGuard, SelectionSource, WatchEvent, WatchMode};
+use crate::clipboard::{
+    EchoGuard, SelectionReadError, SelectionSource, WatchCapability, WatchMode, WatchUpdate,
+};
 use crate::theme::SystemTheme;
 use std::io;
 use std::path::PathBuf;
@@ -73,13 +75,13 @@ pub fn load_system_theme() -> SystemTheme {
     imp::load_system_theme()
 }
 
-/// Returns `true` when the current platform/session supports live selection-to-translate.
-pub fn supports_selection_watch() -> bool {
-    imp::supports_selection_watch()
+/// Returns the live watch capability of the current platform/session.
+pub fn watch_capability() -> WatchCapability {
+    imp::watch_capability()
 }
 
 /// Reads the requested selection buffer once for a **One-Shot Trigger**.
-pub fn read_selection(source: SelectionSource) -> Option<String> {
+pub fn read_selection(source: SelectionSource) -> Result<Option<String>, SelectionReadError> {
     imp::read_selection(source)
 }
 
@@ -90,8 +92,8 @@ pub fn start_watch(
     window_focused: Arc<AtomicBool>,
     latest_generation: Arc<AtomicU64>,
     initial_trigger: Option<SelectionSource>,
-    on_event: Sender<WatchEvent>,
-    wake: impl Fn() + Send + 'static,
+    on_event: Sender<WatchUpdate>,
+    wake: impl Fn() + Send + Sync + 'static,
 ) -> Option<WatchHandle> {
     imp::start_watch(
         mode,

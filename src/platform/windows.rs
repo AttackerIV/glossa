@@ -14,8 +14,8 @@ use super::windows_logic::{
 };
 use crate::cli::LaunchRequest;
 use crate::clipboard::{
-    run_trailing_debounce, DebounceInput, EchoGuard, SelectionSource, WatchEvent, WatchMode,
-    MAX_WATCH_CHARS, SELECT_DEBOUNCE,
+    run_trailing_debounce, DebounceInput, EchoGuard, SelectionReadError, SelectionSource,
+    WatchCapability, WatchEvent, WatchMode, WatchUpdate, MAX_WATCH_CHARS, SELECT_DEBOUNCE,
 };
 use crate::theme::SystemTheme;
 use std::ffi::c_void;
@@ -182,18 +182,25 @@ pub(super) fn load_system_theme() -> SystemTheme {
     system_theme_from_registry(apps_use_light_theme, dwm_accent)
 }
 
-pub(super) fn supports_selection_watch() -> bool {
-    !super::watch_disabled()
+pub(super) fn watch_capability() -> WatchCapability {
+    if super::watch_disabled() {
+        WatchCapability::DisabledByEnv
+    } else {
+        WatchCapability::Available
+    }
 }
 
-pub(super) fn read_selection(source: SelectionSource) -> Option<String> {
-    match source {
+pub(super) fn read_selection(
+    source: SelectionSource,
+) -> Result<Option<String>, SelectionReadError> {
+    let text = match source {
         SelectionSource::Clipboard => read_clipboard_text(None),
         SelectionSource::Selection => {
             let uia = UiaClient::new();
             capture_foreground_selection(None, uia.as_ref())
         }
-    }
+    };
+    Ok(text)
 }
 
 pub(super) fn prepare_launch_request(
@@ -201,8 +208,7 @@ pub(super) fn prepare_launch_request(
     raw_args: Vec<String>,
 ) -> (LaunchRequest, Vec<String>) {
     rewrite_windows_launch_request(request, raw_args, || {
-        let uia = UiaClient::new();
-        capture_foreground_selection(None, uia.as_ref())
+        read_selection(SelectionSource::Selection).ok().flatten()
     })
 }
 
@@ -212,8 +218,8 @@ pub(super) fn start_watch(
     window_focused: Arc<AtomicBool>,
     latest_generation: Arc<AtomicU64>,
     initial_trigger: Option<SelectionSource>,
-    on_event: Sender<WatchEvent>,
-    wake: impl Fn() + Send + 'static,
+    on_event: Sender<WatchUpdate>,
+    wake: impl Fn() + Send + Sync + 'static,
 ) -> Option<WatchHandle> {
     if super::watch_disabled() {
         if initial_trigger == Some(SelectionSource::Clipboard) {
@@ -258,7 +264,7 @@ pub(super) fn run_frame_stdin() -> io::Result<()> {
 }
 
 fn emit_watch_event(
-    on_event: &Sender<WatchEvent>,
+    on_event: &Sender<WatchUpdate>,
     wake: &(impl Fn() + ?Sized),
     text: String,
     seen_generation: Option<u64>,
@@ -267,7 +273,7 @@ fn emit_watch_event(
         text,
         seen_generation,
     };
-    if on_event.send(event).is_ok() {
+    if on_event.send(WatchUpdate::Event(event)).is_ok() {
         wake();
     }
 }
@@ -432,7 +438,7 @@ struct CopyWatcherState {
     echo_guard: Arc<Mutex<EchoGuard>>,
     window_focused: Arc<AtomicBool>,
     last_seq: u32,
-    on_event: Sender<WatchEvent>,
+    on_event: Sender<WatchUpdate>,
     wake: Box<dyn Fn() + Send + 'static>,
 }
 
@@ -480,7 +486,7 @@ fn start_copy_watch(
     echo_guard: Arc<Mutex<EchoGuard>>,
     window_focused: Arc<AtomicBool>,
     initial_trigger: Option<SelectionSource>,
-    on_event: Sender<WatchEvent>,
+    on_event: Sender<WatchUpdate>,
     wake: Box<dyn Fn() + Send + 'static>,
 ) -> Option<WatchHandle> {
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1057,7 +1063,7 @@ fn start_select_watch(
     echo_guard: Arc<Mutex<EchoGuard>>,
     window_focused: Arc<AtomicBool>,
     latest_generation: Arc<AtomicU64>,
-    on_event: Sender<WatchEvent>,
+    on_event: Sender<WatchUpdate>,
     wake: Box<dyn Fn() + Send + 'static>,
 ) -> Option<WatchHandle> {
     let stop_flag = Arc::new(AtomicBool::new(false));

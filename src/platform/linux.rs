@@ -3,13 +3,16 @@
 
 use crate::cli::LaunchRequest;
 use crate::clipboard::{
-    normalize_bounded_selection, run_trailing_debounce, DebounceInput, EchoGuard, SelectionSource,
-    StartupSeed, WatchEvent, WatchMode, SELECT_DEBOUNCE,
+    normalize_bounded_selection, run_trailing_debounce, DebounceInput, DegradedReason, EchoGuard,
+    SelectionReadError, SelectionSource, StartupSeed, WatchCapability, WatchEvent, WatchMode,
+    WatchUpdate, SELECT_DEBOUNCE,
 };
 use crate::theme::{Rgb, SystemTheme};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +23,8 @@ use std::time::{Duration, Instant};
 
 /// Hard cap on a single clipboard frame read by `--frame-stdin` (64 KiB).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Cap on retained `wl-paste --watch` stderr text used to classify compositor refusals.
+const MAX_WATCH_STDERR_BYTES: usize = 2048;
 /// How long an unsettled selection auto-cleared by `--paste-once` remains
 /// recoverable for an explicit forwarded `--from-selection` request.
 const RECENT_CLEAR_TTL: Duration = Duration::from_secs(5);
@@ -82,7 +87,9 @@ pub(super) fn load_system_theme() -> SystemTheme {
 
 /// Reads the Wayland clipboard or primary selection once via `wl-paste`,
 /// explicitly requesting UTF-8 text and capping reads at `MAX_FRAME_BYTES`.
-pub(super) fn read_selection(source: SelectionSource) -> Option<String> {
+pub(super) fn read_selection(
+    source: SelectionSource,
+) -> Result<Option<String>, SelectionReadError> {
     let stop = AtomicBool::new(false);
     let child_slot = Arc::new(Mutex::new(None));
     read_selection_cancellable(source, &stop, &child_slot)
@@ -90,45 +97,55 @@ pub(super) fn read_selection(source: SelectionSource) -> Option<String> {
 
 /// Cancellable variant of [`read_selection`] whose spawned `wl-paste` child is
 /// tracked in `child_slot` so [`WatchHandle::stop`] immediately kills and reaps
-/// a slow or hung clipboard owner.
+/// a slow or hung clipboard owner. Only actionable environment failures return
+/// `Err`; empty/non-text/oversized or stopped reads return `Ok(None)`.
 fn read_selection_cancellable(
     source: SelectionSource,
     stop: &AtomicBool,
     child_slot: &Arc<Mutex<Option<Child>>>,
-) -> Option<String> {
-    if !wayland_session() || stop.load(Ordering::Relaxed) {
-        return None;
+) -> Result<Option<String>, SelectionReadError> {
+    if !wayland_session() {
+        return Err(SelectionReadError::NonWaylandSession);
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Ok(None);
     }
     let mut cmd = Command::new("wl-paste");
     cmd.args(["--no-newline", "--type", "text/plain;charset=utf-8"]);
     if matches!(source, SelectionSource::Selection) {
         cmd.arg("--primary");
     }
-    let mut child = cmd
+    let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(SelectionReadError::MissingWlClipboard);
+        }
+        Err(_) => return Ok(None),
+    };
 
     let mut stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Ok(None);
         }
     };
     {
         let Ok(mut slot) = child_slot.lock() else {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Ok(None);
         };
         if stop.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Ok(None);
         }
         *slot = Some(child);
     }
@@ -143,20 +160,22 @@ fn read_selection_cancellable(
 
     let Some(mut child) = child_slot.lock().ok().and_then(|mut slot| slot.take()) else {
         // Already killed and reaped by WatchHandle::stop().
-        return None;
+        return Ok(None);
     };
 
     if stop.load(Ordering::Relaxed) || !read_ok || buf.len() > MAX_FRAME_BYTES {
         let _ = child.kill();
         let _ = child.wait();
-        return None;
+        return Ok(None);
     }
 
-    let status = child.wait().ok()?;
+    let Ok(status) = child.wait() else {
+        return Ok(None);
+    };
     if !status.success() {
-        return None;
+        return Ok(None);
     }
-    parse_selection_bytes(&buf)
+    Ok(parse_selection_bytes(&buf))
 }
 
 fn parse_selection_bytes(bytes: &[u8]) -> Option<String> {
@@ -234,8 +253,68 @@ impl Drop for WatchHandle {
     }
 }
 
-pub(super) fn supports_selection_watch() -> bool {
-    wayland_session() && !super::watch_disabled()
+pub(super) fn watch_capability() -> WatchCapability {
+    classify_linux_capability(
+        wayland_session(),
+        super::watch_disabled(),
+        find_in_path("wl-paste", std::env::var_os("PATH").as_deref()),
+    )
+}
+
+fn classify_linux_capability(
+    wayland_display: bool,
+    watch_disabled: bool,
+    has_wl_paste: bool,
+) -> WatchCapability {
+    if watch_disabled {
+        WatchCapability::DisabledByEnv
+    } else if !wayland_display {
+        WatchCapability::Degraded(DegradedReason::NonWaylandSession)
+    } else if !has_wl_paste {
+        WatchCapability::Degraded(DegradedReason::MissingWlClipboard)
+    } else {
+        WatchCapability::Available
+    }
+}
+
+fn find_in_path(program: &str, path_env: Option<&OsStr>) -> bool {
+    path_env.is_some_and(|paths| {
+        std::env::split_paths(paths).any(|dir| {
+            fs::metadata(dir.join(program))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    })
+}
+
+fn classify_watch_stderr(stderr: &str) -> Option<DegradedReason> {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "data-control",
+        "data_control",
+        "zwlr_data_control",
+        "ext_data_control",
+        "compositor doesn't support",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    .then_some(DegradedReason::UnsupportedWaylandDataControl)
+}
+
+fn drain_watch_stderr(mut stderr: impl Read) -> String {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < MAX_WATCH_STDERR_BYTES {
+                    let take = n.min(MAX_WATCH_STDERR_BYTES - kept.len());
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 pub(super) fn start_watch(
@@ -244,8 +323,8 @@ pub(super) fn start_watch(
     window_focused: Arc<AtomicBool>,
     latest_generation: Arc<AtomicU64>,
     initial_trigger: Option<SelectionSource>,
-    on_event: Sender<WatchEvent>,
-    wake: impl Fn() + Send + 'static,
+    on_event: Sender<WatchUpdate>,
+    wake: impl Fn() + Send + Sync + 'static,
 ) -> Option<WatchHandle> {
     if !wayland_session() {
         crate::debug_log!("WAYLAND_DISPLAY unset; skipping Wayland clipboard watch");
@@ -262,6 +341,7 @@ pub(super) fn start_watch(
     let stop = Arc::new(AtomicBool::new(false));
     let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let recently_cleared = ClearedSelection::default();
+    let wake = Arc::new(wake);
 
     let stop_thread = Arc::clone(&stop);
     let child_thread = Arc::clone(&child_slot);
@@ -274,7 +354,9 @@ pub(super) fn start_watch(
             // - Keeps the startup seed watcher-local so mode switches never interfere.
             // - When the initial one-shot trigger targets the same buffer, reuses this
             //   single read so `--paste-once` selections are never drained early.
-            let existing = read_selection_cancellable(watched_source, &stop_thread, &child_thread);
+            let existing = read_selection_cancellable(watched_source, &stop_thread, &child_thread)
+                .ok()
+                .flatten();
             if stop_thread.load(Ordering::Acquire) {
                 return;
             }
@@ -285,7 +367,7 @@ pub(super) fn start_watch(
                         text,
                         seen_generation: None,
                     };
-                    if on_event.send(event).is_ok() {
+                    if on_event.send(WatchUpdate::Event(event)).is_ok() {
                         wake();
                     }
                 }
@@ -305,12 +387,20 @@ pub(super) fn start_watch(
                 .arg("--frame-stdin")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
             {
                 Ok(child) => child,
                 Err(err) => {
                     crate::debug_log!("failed to spawn wl-paste watcher: {err}");
+                    if err.kind() == io::ErrorKind::NotFound && !stop_thread.load(Ordering::Acquire)
+                    {
+                        let reason = DegradedReason::MissingWlClipboard;
+                        eprintln!("glossa: {}", reason.hint());
+                        if on_event.send(WatchUpdate::Degraded(reason)).is_ok() {
+                            wake();
+                        }
+                    }
                     return;
                 }
             };
@@ -320,6 +410,10 @@ pub(super) fn start_watch(
                 let _ = child.wait();
                 return;
             };
+            let stderr_reader = child
+                .stderr
+                .take()
+                .map(|stderr| thread::spawn(move || drain_watch_stderr(stderr)));
             if let Ok(mut slot) = child_thread.lock() {
                 if stop_thread.load(Ordering::Acquire) {
                     let _ = child.kill();
@@ -339,6 +433,7 @@ pub(super) fn start_watch(
                 let guard_debounce = Arc::clone(&echo_guard);
                 let gen_debounce = Arc::clone(&latest_generation);
                 let tx_debounce = on_event.clone();
+                let wake_debounce = Arc::clone(&wake);
                 let debounce_handle = thread::Builder::new()
                     .name("glossa-select-debounce".into())
                     .spawn(move || {
@@ -368,9 +463,9 @@ pub(super) fn start_watch(
                                 };
                                 if !stop_debounce.load(Ordering::Acquire)
                                     && gen_debounce.load(Ordering::Relaxed) == seen_gen
-                                    && tx_debounce.send(event).is_ok()
+                                    && tx_debounce.send(WatchUpdate::Event(event)).is_ok()
                                 {
-                                    wake();
+                                    wake_debounce();
                                 }
                             }
                         });
@@ -487,7 +582,7 @@ pub(super) fn start_watch(
                                     seen_generation: None,
                                 };
                                 if !stop_thread.load(Ordering::Acquire)
-                                    && on_event.send(event).is_ok()
+                                    && on_event.send(WatchUpdate::Event(event)).is_ok()
                                 {
                                     wake();
                                 }
@@ -498,6 +593,17 @@ pub(super) fn start_watch(
                 }
             }
             reap_child(&child_thread);
+            let stderr_text = stderr_reader
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
+            if !stop_thread.load(Ordering::Acquire) {
+                if let Some(reason) = classify_watch_stderr(&stderr_text) {
+                    eprintln!("glossa: {}", reason.hint());
+                    if on_event.send(WatchUpdate::Degraded(reason)).is_ok() {
+                        wake();
+                    }
+                }
+            }
         })
         .ok()?;
 
@@ -815,6 +921,104 @@ mod tests {
         let css = "@define-color window_bg_color #红;\n@define-color window_fg_color #中文字;\n";
         let theme = parse_gtk_css(css);
         assert!(!theme.has_palette());
+    }
+
+    #[test]
+    fn classify_linux_capability_covers_all_environment_combinations() {
+        for wayland in [false, true] {
+            for disabled in [false, true] {
+                for has_wl_paste in [false, true] {
+                    let got = classify_linux_capability(wayland, disabled, has_wl_paste);
+                    let expected = if disabled {
+                        WatchCapability::DisabledByEnv
+                    } else if !wayland {
+                        WatchCapability::Degraded(DegradedReason::NonWaylandSession)
+                    } else if !has_wl_paste {
+                        WatchCapability::Degraded(DegradedReason::MissingWlClipboard)
+                    } else {
+                        WatchCapability::Available
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "wayland={wayland} disabled={disabled} has_wl_paste={has_wl_paste}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_in_path_requires_executable_regular_file_in_listed_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "glossa-path-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let non_exec = dir_a.join("wl-paste");
+        fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec = dir_b.join("wl-paste");
+        fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir_c = base.join("c");
+        fs::create_dir_all(dir_c.join("wl-paste")).unwrap();
+        assert!(!find_in_path("wl-paste", Some(dir_c.as_os_str())));
+
+        let both = std::env::join_paths([&dir_a, &dir_b]).unwrap();
+        let only_a = std::env::join_paths([&dir_a]).unwrap();
+
+        assert!(!find_in_path("wl-paste", None));
+        assert!(!find_in_path("wl-paste", Some(only_a.as_os_str())));
+        assert!(find_in_path("wl-paste", Some(both.as_os_str())));
+        assert!(find_in_path("wl-paste", Some(dir_b.as_os_str())));
+        assert!(!find_in_path("missing-tool", Some(both.as_os_str())));
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn classify_watch_stderr_detects_compositor_data_control_refusals_only() {
+        for refusal in [
+            "wl-paste: error: compositor doesn't support the zwlr_data_control_manager_v1 global",
+            "Error: ext-data-control protocol is not supported by the compositor",
+            "failed to bind data_control manager",
+            "COMPOSITOR DOESN'T SUPPORT data-control",
+        ] {
+            assert_eq!(
+                classify_watch_stderr(refusal),
+                Some(DegradedReason::UnsupportedWaylandDataControl),
+                "expected refusal match for: {refusal}"
+            );
+        }
+        for benign in [
+            "",
+            "wl-paste: stopped by signal",
+            "permission denied on /tmp/sock",
+        ] {
+            assert_eq!(
+                classify_watch_stderr(benign),
+                None,
+                "unexpected match: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_watch_stderr_is_bounded_and_keeps_prefix() {
+        let large = format!("data-control unsupported\n{}", "x".repeat(10_000));
+        let drained = drain_watch_stderr(Cursor::new(large.into_bytes()));
+        assert_eq!(drained.len(), MAX_WATCH_STDERR_BYTES);
+        assert!(classify_watch_stderr(&drained).is_some());
     }
 
     #[test]

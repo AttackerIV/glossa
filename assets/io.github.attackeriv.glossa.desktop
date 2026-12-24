@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Glossa
+Comment=Minimal English-Chinese translator built for reading
+Exec=glossa
+Icon=io.github.attackeriv.glossa
+Terminal=false
+Categories=Utility;Office;
+StartupWMClass=io.github.attackeriv.glossa

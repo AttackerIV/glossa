@@ -1,7 +1,10 @@
 //! Fallback platform implementation for targets other than Linux and Windows.
 
 use crate::cli::LaunchRequest;
-use crate::clipboard::{EchoGuard, SelectionSource, WatchEvent, WatchMode};
+use crate::clipboard::{
+    DegradedReason, EchoGuard, SelectionReadError, SelectionSource, WatchCapability, WatchMode,
+    WatchUpdate,
+};
 use crate::theme::SystemTheme;
 use std::io;
 use std::path::PathBuf;
@@ -46,12 +49,18 @@ pub(super) fn load_system_theme() -> SystemTheme {
     SystemTheme::default()
 }
 
-pub(super) fn supports_selection_watch() -> bool {
-    false
+pub(super) fn watch_capability() -> WatchCapability {
+    if super::watch_disabled() {
+        WatchCapability::DisabledByEnv
+    } else {
+        WatchCapability::Degraded(DegradedReason::UnsupportedPlatform)
+    }
 }
 
-pub(super) fn read_selection(_source: SelectionSource) -> Option<String> {
-    None
+pub(super) fn read_selection(
+    _source: SelectionSource,
+) -> Result<Option<String>, SelectionReadError> {
+    Err(SelectionReadError::UnsupportedPlatform)
 }
 
 pub(super) fn start_watch(
@@ -60,8 +69,8 @@ pub(super) fn start_watch(
     _window_focused: Arc<AtomicBool>,
     _latest_generation: Arc<AtomicU64>,
     _initial_trigger: Option<SelectionSource>,
-    _on_event: Sender<WatchEvent>,
-    _wake: impl Fn() + Send + 'static,
+    _on_event: Sender<WatchUpdate>,
+    _wake: impl Fn() + Send + Sync + 'static,
 ) -> Option<WatchHandle> {
     None
 }

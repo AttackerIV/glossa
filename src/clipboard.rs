@@ -69,6 +69,78 @@ pub fn normalize_bounded_selection(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
+/// Reason live clipboard watching is unavailable (Tier 2 degraded capability).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DegradedReason {
+    NonWaylandSession,
+    MissingWlClipboard,
+    UnsupportedWaylandDataControl,
+    UnsupportedPlatform,
+}
+
+impl DegradedReason {
+    /// Concise single-line remediation hint shown in the Empty View and `stderr`.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::NonWaylandSession => "Wayland session required for live Copy / Select",
+            Self::MissingWlClipboard => "Install wl-clipboard for live Copy / Select",
+            Self::UnsupportedWaylandDataControl => {
+                "Use --from-selection / --from-clipboard shortcuts on this compositor"
+            }
+            Self::UnsupportedPlatform => "Live clipboard watch is unavailable on this platform",
+        }
+    }
+}
+
+/// Capability of the current platform/session to run a live clipboard watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchCapability {
+    Available,
+    DisabledByEnv,
+    Degraded(DegradedReason),
+}
+
+impl WatchCapability {
+    pub fn supports_live_watch(self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    pub fn degraded_hint(self) -> Option<&'static str> {
+        match self {
+            Self::Degraded(reason) => Some(reason.hint()),
+            Self::Available | Self::DisabledByEnv => None,
+        }
+    }
+}
+
+/// Message sent over the live watcher channel to the UI shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchUpdate {
+    Event(WatchEvent),
+    Degraded(DegradedReason),
+}
+
+/// Actionable environment failure when an explicit **One-Shot Trigger** reads a selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionReadError {
+    MissingWlClipboard,
+    NonWaylandSession,
+    UnsupportedPlatform,
+}
+
+impl std::fmt::Display for SelectionReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self {
+            Self::MissingWlClipboard => "wl-paste not found — install wl-clipboard",
+            Self::NonWaylandSession => "Wayland session required to read selection",
+            Self::UnsupportedPlatform => "selection capture is unavailable on this platform",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for SelectionReadError {}
+
 /// Event emitted by a live clipboard/selection watcher to the UI shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchEvent {
@@ -298,6 +370,46 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn selection_read_error_messages_are_actionable_and_specific() {
+        assert_eq!(
+            SelectionReadError::MissingWlClipboard.to_string(),
+            "wl-paste not found — install wl-clipboard"
+        );
+        assert_eq!(
+            SelectionReadError::NonWaylandSession.to_string(),
+            "Wayland session required to read selection"
+        );
+        assert_eq!(
+            SelectionReadError::UnsupportedPlatform.to_string(),
+            "selection capture is unavailable on this platform"
+        );
+    }
+
+    #[test]
+    fn watch_capability_helpers_distinguish_live_disabled_and_degraded() {
+        assert!(WatchCapability::Available.supports_live_watch());
+        assert!(!WatchCapability::DisabledByEnv.supports_live_watch());
+        assert!(
+            !WatchCapability::Degraded(DegradedReason::MissingWlClipboard).supports_live_watch()
+        );
+
+        assert_eq!(WatchCapability::Available.degraded_hint(), None);
+        assert_eq!(WatchCapability::DisabledByEnv.degraded_hint(), None);
+        for reason in [
+            DegradedReason::NonWaylandSession,
+            DegradedReason::MissingWlClipboard,
+            DegradedReason::UnsupportedWaylandDataControl,
+            DegradedReason::UnsupportedPlatform,
+        ] {
+            assert_eq!(
+                WatchCapability::Degraded(reason).degraded_hint(),
+                Some(reason.hint())
+            );
+            assert!(!reason.hint().is_empty() && !reason.hint().contains('\n'));
+        }
     }
 
     #[test]

@@ -16,7 +16,10 @@ use cpui::{
 use cpui_desktop::SingleInstance;
 use futures_util::{pin_mut, select_biased, FutureExt};
 use glossa::cli::{parse_args, CliAction, LaunchRequest};
-use glossa::clipboard::{normalize_text, EchoGuard, SelectionSource, WatchEvent, WatchMode};
+use glossa::clipboard::{
+    normalize_text, EchoGuard, SelectionReadError, SelectionSource, WatchCapability, WatchMode,
+    WatchUpdate,
+};
 use glossa::platform::{self, WatchHandle};
 use glossa::state::{AppState, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use glossa::theme::{Rgb, SystemTheme};
@@ -295,12 +298,12 @@ pub struct GlossaApp {
     worker_handle: Option<thread::JoinHandle<()>>,
     worker_rx: Receiver<WorkerUpdate>,
     worker_waker: Arc<Mutex<Option<Waker>>>,
-    trigger_rx: Receiver<String>,
-    trigger_tx: Sender<String>,
-    watch_rx: Option<Receiver<WatchEvent>>,
+    trigger_rx: Receiver<Result<String, SelectionReadError>>,
+    trigger_tx: Sender<Result<String, SelectionReadError>>,
+    watch_rx: Option<Receiver<WatchUpdate>>,
     watch_started: bool,
     watch_handle: Option<WatchHandle>,
-    supports_select: bool,
+    watch_capability: WatchCapability,
     initial_request: Option<LaunchRequest>,
 }
 
@@ -313,7 +316,7 @@ impl GlossaApp {
         let translator = Translator::new().map_err(|err| err.to_string())?;
         let (worker_tx, work_rx) = watch::channel::<Option<TranslationJob>>(None);
         let (result_tx, worker_rx) = mpsc::channel::<WorkerUpdate>();
-        let (trigger_tx, trigger_rx) = mpsc::channel::<String>();
+        let (trigger_tx, trigger_rx) = mpsc::channel::<Result<String, SelectionReadError>>();
         let latest_generation = Arc::new(AtomicU64::new(0));
         let worker_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
 
@@ -329,6 +332,10 @@ impl GlossaApp {
             LaunchRequest::Open => None,
             other => Some(other),
         };
+        let watch_capability = platform::watch_capability();
+        if let Some(hint) = watch_capability.degraded_hint() {
+            eprintln!("glossa: {hint}");
+        }
 
         Ok(Self {
             instance,
@@ -359,13 +366,13 @@ impl GlossaApp {
             watch_rx: None,
             watch_started: false,
             watch_handle: None,
-            supports_select: platform::supports_selection_watch(),
+            watch_capability,
             initial_request,
         })
     }
 
     fn effective_watch_mode(&self) -> WatchMode {
-        if self.supports_select {
+        if self.watch_capability.supports_live_watch() {
             self.state.watch_mode
         } else {
             WatchMode::Copy
@@ -381,7 +388,7 @@ impl GlossaApp {
         }
         self.watch_rx = None;
 
-        let (watch_tx, watch_rx) = mpsc::channel::<WatchEvent>();
+        let (watch_tx, watch_rx) = mpsc::channel::<WatchUpdate>();
         self.watch_handle = platform::start_watch(
             self.effective_watch_mode(),
             Arc::clone(&self.echo_guard),
@@ -391,13 +398,13 @@ impl GlossaApp {
             watch_tx,
             move || waker.wake(),
         );
-        // Retain `watch_rx` even if `start_watch` returns `None`, because a
-        // disabled watcher can still deliver a one-shot initial trigger.
+        // Retain `watch_rx` even if `start_watch` returns `None`, so runtime
+        // degradation notices (or a one-shot initial trigger) are still drained.
         self.watch_rx = Some(watch_rx);
     }
 
     fn toggle_watch_mode(&mut self) {
-        if !self.supports_select {
+        if !self.watch_capability.supports_live_watch() {
             return;
         }
         self.state.toggle_watch_mode();
@@ -483,15 +490,23 @@ impl GlossaApp {
         let _ = thread::Builder::new()
             .name("glossa-selection-read".into())
             .spawn(move || {
-                let text = platform::read_selection(source).or_else(|| {
-                    let slot = fallback?;
-                    slot.take().or_else(|| {
-                        thread::sleep(Duration::from_millis(25));
-                        slot.take()
-                    })
-                });
-                if let Some(text) = text {
-                    if tx.send(text).is_ok() {
+                let outcome = match platform::read_selection(source) {
+                    Ok(Some(text)) => Some(Ok(text)),
+                    Ok(None) => {
+                        // Genuinely empty selections stay quiet unless a recently
+                        // auto-cleared selection is recoverable; Err never falls back.
+                        let recovered = fallback.and_then(|slot| {
+                            slot.take().or_else(|| {
+                                thread::sleep(Duration::from_millis(25));
+                                slot.take()
+                            })
+                        });
+                        recovered.map(Ok)
+                    }
+                    Err(err) => Some(Err(err)),
+                };
+                if let Some(outcome) = outcome {
+                    if tx.send(outcome).is_ok() {
                         wake(&waker_slot);
                     }
                 }
@@ -499,21 +514,45 @@ impl GlossaApp {
     }
 
     fn drain_background_events(&mut self) {
-        while let Ok(text) = self.trigger_rx.try_recv() {
-            self.enqueue_translation(text);
+        while let Ok(result) = self.trigger_rx.try_recv() {
+            match result {
+                Ok(text) => self.enqueue_translation(text),
+                Err(err) => {
+                    self.in_flight_query = None;
+                    self.content = DisplayContent::Error(err.to_string());
+                    self.set_status(StatusKind::Failed);
+                }
+            }
         }
         let mut pending_watch = Vec::new();
         if let Some(rx) = &self.watch_rx {
-            while let Ok(event) = rx.try_recv() {
-                pending_watch.push(event);
+            while let Ok(update) = rx.try_recv() {
+                pending_watch.push(update);
             }
         }
         let batch_gen = self.latest_generation.load(Ordering::Relaxed);
-        let latest_watch = pending_watch.into_iter().rev().find(|event| {
-            event
-                .seen_generation
-                .is_none_or(|seen_gen| seen_gen == batch_gen)
-        });
+        let mut latest_watch = None;
+        for update in pending_watch {
+            match update {
+                WatchUpdate::Event(event) => {
+                    if event
+                        .seen_generation
+                        .is_none_or(|seen_gen| seen_gen == batch_gen)
+                    {
+                        latest_watch = Some(event);
+                    }
+                }
+                WatchUpdate::Degraded(reason) => {
+                    // Tier 2 Degraded Capability: switch to manual typing and stop
+                    // the watcher, leaving status neutral (never red).
+                    self.watch_capability = WatchCapability::Degraded(reason);
+                    if let Some(handle) = self.watch_handle.take() {
+                        handle.stop();
+                    }
+                    self.watch_rx = None;
+                }
+            }
+        }
         if let Some(event) = latest_watch {
             self.enqueue_translation(event.text);
         }
@@ -613,17 +652,24 @@ impl App for GlossaApp {
 
         if !self.watch_started {
             self.watch_started = true;
-            let mode = self.effective_watch_mode();
-            let initial_trigger = match self.initial_request {
-                Some(LaunchRequest::FromClipboard) if mode == WatchMode::Copy => {
-                    self.initial_request = None;
-                    Some(SelectionSource::Clipboard)
+            let initial_trigger = if self.watch_capability == WatchCapability::Available {
+                let mode = self.effective_watch_mode();
+                match self.initial_request {
+                    Some(LaunchRequest::FromClipboard) if mode == WatchMode::Copy => {
+                        self.initial_request = None;
+                        Some(SelectionSource::Clipboard)
+                    }
+                    Some(LaunchRequest::FromSelection) if mode == WatchMode::Select => {
+                        self.initial_request = None;
+                        Some(SelectionSource::Selection)
+                    }
+                    _ => None,
                 }
-                Some(LaunchRequest::FromSelection) if mode == WatchMode::Select => {
-                    self.initial_request = None;
-                    Some(SelectionSource::Selection)
-                }
-                _ => None,
+            } else {
+                // Let `dispatch_launch_request` run a one-shot read so
+                // `GLOSSA_NO_WATCH=1` still translates and missing `wl-clipboard`
+                // surfaces as a Tier 3 Action Error.
+                None
             };
             self.start_watcher(waker.clone(), initial_trigger);
         }
@@ -708,6 +754,8 @@ impl App for GlossaApp {
 
         let has_copyable = matches!(self.content, DisplayContent::Result { .. });
         let is_select_mode = self.effective_watch_mode().is_select();
+        let (empty_prompt, empty_hint) =
+            empty_view_copy(self.watch_capability, self.effective_watch_mode());
 
         // Per-control independent hover animations (non-interactive chrome stays quiet).
         let close_reveal = ui.animate("close_hover", if self.close_hovered { 1.0 } else { 0.0 });
@@ -784,11 +832,6 @@ impl App for GlossaApp {
                     .h_fill()
                     .children(|ui| match &self.content {
                         DisplayContent::Empty => {
-                            let empty_prompt = if is_select_mode {
-                                "Type or Select"
-                            } else {
-                                "Type or Copy"
-                            };
                             ui.container(Style::column().w_fill().h_fill().center().gap(10))
                                 .children(|ui| {
                                     ui.text(empty_prompt)
@@ -820,6 +863,12 @@ impl App for GlossaApp {
                                                 .text_color(desc_color);
                                         },
                                     );
+
+                                    if let Some(hint) = empty_hint {
+                                        ui.text(hint)
+                                            .text_size((font_size - 4.0).max(10.0))
+                                            .text_color(theme.warning.alpha(0.9));
+                                    }
                                 });
                         }
                         DisplayContent::Error(err) => {
@@ -1005,7 +1054,7 @@ impl App for GlossaApp {
                             next_input_hovered = true;
                         }
 
-                        if self.supports_select {
+                        if self.watch_capability.supports_live_watch() {
                             let (clicked, hovered) =
                                 select_mode_button(ui, is_select_mode, select_alpha);
                             next_select_hovered = hovered;
@@ -1068,6 +1117,18 @@ impl App for GlossaApp {
             self.shutdown();
             ui.quit();
         }
+    }
+}
+
+fn empty_view_copy(
+    capability: WatchCapability,
+    watch_mode: WatchMode,
+) -> (&'static str, Option<&'static str>) {
+    match (capability, watch_mode) {
+        (WatchCapability::Available, WatchMode::Select) => ("Type or Select", None),
+        (WatchCapability::Available, WatchMode::Copy) => ("Type or Copy", None),
+        (WatchCapability::DisabledByEnv, _) => ("Type to translate", None),
+        (WatchCapability::Degraded(reason), _) => ("Type to translate", Some(reason.hint())),
     }
 }
 
@@ -1218,6 +1279,142 @@ fn wake(slot: &Arc<Mutex<Option<Waker>>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cpui_desktop::Acquired;
+    use glossa::clipboard::{DegradedReason, WatchEvent};
+
+    fn test_app() -> GlossaApp {
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = format!(
+            "io.github.attackeriv.glossa.test.{}.{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let instance = match SingleInstance::acquire(&id) {
+            Ok(Acquired::Held(instance)) => instance,
+            other => panic!("expected fresh single-instance lock: {other:?}"),
+        };
+        let mut app = GlossaApp::new(instance, AppState::default(), LaunchRequest::Open)
+            .expect("GlossaApp initializes offline");
+        // Prevent filesystem writes on drop if any state method marks dirty.
+        app.state_dirty_since = None;
+        app
+    }
+
+    #[test]
+    fn empty_view_copy_covers_all_capability_and_mode_combinations() {
+        use DegradedReason as D;
+        use WatchCapability as C;
+        use WatchMode as M;
+
+        assert_eq!(
+            empty_view_copy(C::Available, M::Copy),
+            ("Type or Copy", None)
+        );
+        assert_eq!(
+            empty_view_copy(C::Available, M::Select),
+            ("Type or Select", None)
+        );
+        for mode in [M::Copy, M::Select] {
+            assert_eq!(
+                empty_view_copy(C::DisabledByEnv, mode),
+                ("Type to translate", None)
+            );
+            for reason in [
+                D::NonWaylandSession,
+                D::MissingWlClipboard,
+                D::UnsupportedWaylandDataControl,
+                D::UnsupportedPlatform,
+            ] {
+                assert_eq!(
+                    empty_view_copy(C::Degraded(reason), mode),
+                    ("Type to translate", Some(reason.hint()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tier2_degradation_keeps_status_neutral_and_hides_select() {
+        let mut app = test_app();
+        app.watch_capability = WatchCapability::Available;
+        app.status = StatusKind::Waiting;
+        app.content = DisplayContent::Empty;
+        let (watch_tx, watch_rx) = mpsc::channel::<WatchUpdate>();
+        app.watch_rx = Some(watch_rx);
+
+        watch_tx
+            .send(WatchUpdate::Degraded(DegradedReason::MissingWlClipboard))
+            .unwrap();
+        app.drain_background_events();
+
+        assert_eq!(
+            app.watch_capability,
+            WatchCapability::Degraded(DegradedReason::MissingWlClipboard)
+        );
+        assert!(!app.watch_capability.supports_live_watch());
+        assert_eq!(app.status, StatusKind::Waiting);
+        assert_eq!(
+            app.status.settled_color(&Theme::light()),
+            Theme::light().muted_foreground
+        );
+        assert!(matches!(app.content, DisplayContent::Empty));
+        assert!(app.watch_handle.is_none());
+        assert_eq!(
+            empty_view_copy(app.watch_capability, app.effective_watch_mode()),
+            (
+                "Type to translate",
+                Some("Install wl-clipboard for live Copy / Select")
+            )
+        );
+    }
+
+    #[test]
+    fn tier3_selection_read_error_turns_status_and_margin_rule_red() {
+        let mut app = test_app();
+        app.watch_capability = WatchCapability::Degraded(DegradedReason::MissingWlClipboard);
+        app.status = StatusKind::Waiting;
+        app.in_flight_query = Some("stale".into());
+
+        app.trigger_tx
+            .send(Err(SelectionReadError::MissingWlClipboard))
+            .unwrap();
+        app.drain_background_events();
+
+        assert_eq!(app.status, StatusKind::Failed);
+        assert!(app.in_flight_query.is_none());
+        assert_eq!(
+            app.status.settled_color(&Theme::dark()),
+            Theme::dark().danger
+        );
+        match &app.content {
+            DisplayContent::Error(msg) => {
+                assert_eq!(msg, "wl-paste not found — install wl-clipboard")
+            }
+            _ => panic!("expected DisplayContent::Error, got empty or result"),
+        }
+        // Capability stays degraded; the status dot color belongs to Tier 3.
+        assert!(!app.watch_capability.supports_live_watch());
+    }
+
+    #[test]
+    fn watch_text_events_still_reach_translation_enqueue() {
+        let mut app = test_app();
+        app.watch_capability = WatchCapability::Available;
+        let (watch_tx, watch_rx) = mpsc::channel::<WatchUpdate>();
+        app.watch_rx = Some(watch_rx);
+
+        watch_tx
+            .send(WatchUpdate::Event(WatchEvent {
+                text: "conserve".into(),
+                seen_generation: None,
+            }))
+            .unwrap();
+        app.drain_background_events();
+
+        // Watch text enters translation (Working status with an in-flight query).
+        assert_eq!(app.status, StatusKind::Working);
+        assert_eq!(app.in_flight_query.as_deref(), Some("conserve"));
+    }
 
     #[test]
     fn duplicate_in_flight_query_is_skipped_only_while_working() {

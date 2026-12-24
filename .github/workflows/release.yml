@@ -52,7 +52,7 @@ jobs:
         run: |
           VERSION="${TAG#v}"
           ARCHIVE="glossa-${VERSION}-${NIX_SYSTEM}.tar.gz"
-          tar -czf "${ARCHIVE}" -C target/release glossa
+          tar -czf "${ARCHIVE}" -C target/release glossa -C "${PWD}/assets" io.github.attackeriv.glossa.desktop io.github.attackeriv.glossa.svg
           HASH="sha256-$(openssl dgst -sha256 -binary "${ARCHIVE}" | openssl base64 -A)"
           echo "${HASH}" > "${ARCHIVE}.sri"
       - uses: actions/upload-artifact@v4
