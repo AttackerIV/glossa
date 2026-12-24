@@ -6,6 +6,53 @@ on:
   pull_request:
 
 jobs:
+  commits:
+    name: Commit messages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check Conventional Commits
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          PATTERN='^(feat|fix|docs|chore|build|ci|refactor|test)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^[:space:]].*$'
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            COMMITS="$(git log --no-merges --format='%H%x09%s' "${PR_BASE}..${PR_HEAD}")"
+          elif [[ -n "${PUSH_BEFORE}" && "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]] \
+            && git merge-base --is-ancestor "${PUSH_BEFORE}" "${HEAD_SHA}" 2>/dev/null; then
+            COMMITS="$(git log --no-merges --format='%H%x09%s' "${PUSH_BEFORE}..${HEAD_SHA}")"
+          else
+            COMMITS="$(git log -n 1 --no-merges --format='%H%x09%s' "${HEAD_SHA}")"
+          fi
+
+          FAILED=0
+          CHECKED=0
+          while IFS=$'\t' read -r sha subject; do
+            [[ -z "${sha}" ]] && continue
+            CHECKED=$((CHECKED + 1))
+            if [[ ! "${subject}" =~ ${PATTERN} ]]; then
+              echo "Invalid commit subject (${sha:0:7}): ${subject}" >&2
+              FAILED=1
+            fi
+          done <<< "${COMMITS}"
+
+          if [[ "${FAILED}" -ne 0 ]]; then
+            echo "Expected: <type>(<optional-scope>): <imperative English subject>" >&2
+            echo "Allowed types: feat, fix, docs, chore, build, ci, refactor, test" >&2
+            echo "Example: chore(nix): update prebuilt hashes for v0.1.1" >&2
+            exit 1
+          fi
+
+          echo "Checked ${CHECKED} commit(s): all match Conventional Commits."
+
   rust:
     name: Rust checks
     runs-on: ubuntu-24.04

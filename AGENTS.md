@@ -14,6 +14,11 @@ Uses the five default canonical triage labels (`needs-triage`, `needs-info`, `re
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root, created lazily when needed). See `docs/agents/domain.md`.
 
+## Commits
+
+Use Conventional Commits: `<type>(<optional-scope>): <imperative English subject>`.
+Allowed types: `feat`, `fix`, `docs`, `chore`, `build`, `ci`, `refactor`, `test` (for example, `chore(nix): update prebuilt hashes for v0.1.1`).
+
 ## Compass
 
 Start from the design spec in `docs/design.md` and original tickets in `docs/agents/issue-tracker.md`. Check dependencies and acceptance before claiming work. Record evidence and unresolved decisions there.

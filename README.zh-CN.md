@@ -116,6 +116,8 @@ nix flake check
 cargo test -- --ignored
 ```
 
+提交信息遵循 [Conventional Commits](https://www.conventionalcommits.org/) 规范（由 CI 自动校验）。
+
 ## 上游服务说明
 
 `glossa` 面向单机个人日常低频阅读。程序仅将你主动触发翻译的文本直连发送至以下上游服务，不经过第三方代理、不做批量抓取、也不内置用户密钥。实时剪贴板监听会在本地跳过 `CLIPBOARD_STATE=sensitive` 条目，且不在 `/tmp` 写入日志。

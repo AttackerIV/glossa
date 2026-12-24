@@ -116,6 +116,8 @@ Run the opt-in live network smoke test against Youdao, Free Dictionary API, `Ind
 cargo test -- --ignored
 ```
 
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (enforced in CI).
+
 ## Upstream services
 
 `glossa` is built for low-volume personal reading on a single desktop. It sends only the text you translate directly to these upstream services, with no proxies, no scraping, and no bundled credentials. Live clipboard watching skips `CLIPBOARD_STATE=sensitive` entries locally, and no logs are written under `/tmp`.
