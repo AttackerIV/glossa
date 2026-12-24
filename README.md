@@ -50,11 +50,11 @@ You can also run the package directly without installing it.
 nix run github:AttackerIV/glossa
 ```
 
-## Install on Windows
+## Install on Windows (Experimental)
+
+Windows (`x86_64`) support is built and smoke-tested in CI, but has not yet been fully verified on a physical Windows desktop. Feedback and bug reports are welcome.
 
 Download `glossa-<version>-x86_64-windows.zip` from [GitHub Releases](https://github.com/AttackerIV/glossa/releases), extract `glossa.exe`, and run it directly. No installer or background daemon is required.
-
-To launch `glossa` with a keyboard shortcut on Windows, bind `glossa.exe` (or `glossa.exe --from-selection` / `glossa.exe --from-clipboard`) through a Windows shortcut, PowerToys, or AutoHotkey.
 
 ## Use glossa
 
@@ -64,7 +64,7 @@ Launch the floating window in wait mode. Plain launches start on the empty view 
 glossa
 ```
 
-Trigger a single lookup from the command line or a window manager keybinding. Running `glossa` while a window is already open forwards the request to the existing window and focuses it.
+Trigger a single lookup from the command line or your OS/window manager's own shortcut tool. Running `glossa` while a window is already open forwards the request to the existing window and focuses it. On tiling Wayland compositors, match `app-id` `io.github.attackeriv.glossa` if you want the window to open floating.
 
 ```bash
 glossa --from-selection
@@ -88,22 +88,6 @@ Set `GLOSSA_NO_WATCH=1` to disable live clipboard watching while the window is o
 - Click the text-selection icon next to the copy button to toggle between `Copy` mode and live `Select` (highlight-to-translate) mode.
 - Click the bottom-right copy button to copy the full plain-text translation or structured word card.
 - Press `Esc` to close the window. While an input method is composing preedit text, `Esc` cancels composition instead of closing the window.
-
-## Configure Niri
-
-Add a floating window rule and keybindings to your Niri configuration.
-
-```kdl
-window-rule {
-	match app-id=r#"^io\.github\.attackeriv\.glossa$"#
-	open-floating true
-}
-
-binds {
-	Mod+T { spawn "glossa"; }
-	Mod+Shift+T { spawn "glossa" "--from-selection"; }
-}
-```
 
 ## Develop locally
 

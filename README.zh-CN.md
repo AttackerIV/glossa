@@ -50,11 +50,11 @@
 nix run github:AttackerIV/glossa
 ```
 
-## Windows 安装与使用
+## Windows 安装与使用（实验性）
+
+Windows（`x86_64`）支持已通过 CI 编译与 Win32 冒烟测试，但尚未完成 Windows 真机桌面全面实测，欢迎体验与反馈问题。
 
 从 [GitHub Releases](https://github.com/AttackerIV/glossa/releases) 下载便携包 `glossa-<version>-x86_64-windows.zip`，解压出 `glossa.exe` 即可直接运行，无需安装器，也不驻留后台托盘。
-
-如需在 Windows 上通过快捷键唤起，可用 Windows 快捷方式、PowerToys 或 AutoHotkey 绑定 `glossa.exe`（或 `glossa.exe --from-selection` / `glossa.exe --from-clipboard`）。
 
 ## 使用方式
 
@@ -64,7 +64,7 @@ nix run github:AttackerIV/glossa
 glossa
 ```
 
-通过命令行或窗口管理器快捷键触发单次查询。若已有窗口打开，新命令会自动转发到现有窗口并将其聚焦：
+通过命令行或系统/窗口管理器自带的快捷键工具触发单次查询。若已有窗口打开，新命令会自动转发到现有窗口并将其聚焦。在平铺式 Wayland 合成器中，可按 `app-id` `io.github.attackeriv.glossa` 配置浮窗规则：
 
 ```bash
 glossa --from-selection
@@ -88,22 +88,6 @@ GLOSSA_DEBUG=1 glossa
 - 点击底栏复制按钮左侧的划词图标，在 `Copy`（复制翻译）与 `Select`（划词即译）模式间切换。
 - 点击右下角复制按钮，一键复制完整纯文本译文或结构化词卡。
 - 按 `Esc` 关闭窗口；若输入法正在拼写预编辑（preedit），`Esc` 会先取消输入法组合而不关窗。
-
-## 配置 Niri
-
-在 Niri 配置中添加浮窗规则与快捷键：
-
-```kdl
-window-rule {
-	match app-id=r#"^io\.github\.attackeriv\.glossa$"#
-	open-floating true
-}
-
-binds {
-	Mod+T { spawn "glossa"; }
-	Mod+Shift+T { spawn "glossa" "--from-selection"; }
-}
-```
 
 ## 本地开发
 
