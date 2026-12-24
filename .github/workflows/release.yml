@@ -43,9 +43,31 @@ jobs:
             glossa-*.tar.gz
             glossa-*.tar.gz.sri
 
+  build-windows:
+    name: Build (x86_64-windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package portable zip
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $archive = "glossa-$version-x86_64-windows.zip"
+          Compress-Archive -Path target/release/glossa.exe -DestinationPath $archive -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64-windows
+          path: glossa-*-x86_64-windows.zip
+
   publish:
     name: Publish GitHub Release & update nix/sources.json
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +82,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${TAG}" dist/glossa-*.tar.gz \
+          gh release create "${TAG}" dist/glossa-*.tar.gz dist/glossa-*.zip \
             --title "glossa ${TAG}" \
             --generate-notes
       - name: Update nix/sources.json

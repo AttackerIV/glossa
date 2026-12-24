@@ -54,7 +54,7 @@ jobs:
           echo "Checked ${CHECKED} commit(s): all match Conventional Commits."
 
   rust:
-    name: Rust checks
+    name: Rust checks (Linux)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -68,6 +68,22 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Unit tests
         run: cargo test
+
+  rust-windows:
+    name: Rust checks (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit & Windows smoke tests
+        run: cargo test
+      - name: Release build
+        run: cargo build --release --locked
 
   nix:
     name: Nix flake check

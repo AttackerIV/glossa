@@ -14,9 +14,10 @@
 - 句子与段落优先使用 Bilibili `Index-Translate-9B` 翻译，按字数分级控制超时（2.5 到 12 秒），失败或超时后自动回退到 Microsoft Edge，并对异常线路执行 5 分钟内存冷却。
 - 英文单词在 2 秒预算内并发查询有道词典 JSON 与 Free Dictionary API，按精确大小写缓存最多 128 张成功词卡；未命中或超时时自动降级为句译。
 - 基于 `cpui` 纯 CPU 渲染，不依赖 GPU 上下文、GTK4 运行时或 OpenSSL。
-- 在 Linux 桌面下自动读取 GTK4 或 GTK3 主题配色与界面字体，其他环境回退到 `cpui` 默认外观。
-- 窗口打开期间实时监听 Wayland 剪贴板（`Copy` 复制模式）或选区划词（`Select` 模式，含 250ms 拖选防抖与窗内聚焦静默）；启动与切换模式时忽略已有旧内容，自动跳过 `CLIPBOARD_STATE=sensitive` 及非文本 MIME，并抑制窗内自复制循环。
-- 窗口尺寸、字号及 `Copy` / `Select` 监听模式自动保存在 `$XDG_STATE_HOME/glossa/state.toml`。
+- 在 Linux 桌面下自动读取 GTK4 或 GTK3 主题配色与界面字体；在 Windows 上自动跟随系统深浅色、DWM 强调色、ClearType 与中文字体回退。
+- 在 Linux Wayland 与 Windows 上，窗口打开期间均支持实时监听剪贴板（`Copy` 复制模式）与划词即译（`Select` 模式）；启动与切换模式时忽略已有旧内容，本地跳过密码管理器与临时剪贴板排除标记（Wayland `CLIPBOARD_STATE=sensitive`、Windows 标准排除格式），并抑制窗内自复制循环。
+- 窗口尺寸、字号及 `Copy` / `Select` 监听模式自动保存在 `$XDG_STATE_HOME/glossa/state.toml`（Linux）或 `%LOCALAPPDATA%\glossa\state.toml`（Windows）。
+- 自动遵循系统代理设置，并使用内置 `rustls`（`webpki-roots`）直连加密通信。
 
 ## 通过 Nix 安装
 
@@ -49,6 +50,12 @@
 nix run github:AttackerIV/glossa
 ```
 
+## Windows 安装与使用
+
+从 [GitHub Releases](https://github.com/AttackerIV/glossa/releases) 下载便携包 `glossa-<version>-x86_64-windows.zip`，解压出 `glossa.exe` 即可直接运行，无需安装器，也不驻留后台托盘。
+
+如需在 Windows 上通过快捷键唤起，可用 Windows 快捷方式、PowerToys 或 AutoHotkey 绑定 `glossa.exe`（或 `glossa.exe --from-selection` / `glossa.exe --from-clipboard`）。
+
 ## 使用方式
 
 直接启动浮窗进入待命状态。普通启动停留在空页，只翻译之后新复制或手动输入的内容：
@@ -60,7 +67,7 @@ glossa
 通过命令行或窗口管理器快捷键触发单次查询。若已有窗口打开，新命令会自动转发到现有窗口并将其聚焦：
 
 ```bash
-glossa --from-primary
+glossa --from-selection
 glossa --from-clipboard
 glossa --text "conserve"
 ```
@@ -78,7 +85,7 @@ GLOSSA_DEBUG=1 glossa
 - 在底部输入框按 `Enter` 翻译手动输入的内容。
 - 按 `Ctrl+=`、`Ctrl+-` 或 `Ctrl+0` 放大、缩小或重置字号。
 - 在词卡或句译中拖选任意文本后，按 `Ctrl+C` 或右键即可复制选中片段。
-- 点击底栏复制按钮左侧的划词图标（Linux Wayland），在 `Copy`（复制翻译）与 `Select`（划词即译）模式间切换。
+- 点击底栏复制按钮左侧的划词图标，在 `Copy`（复制翻译）与 `Select`（划词即译）模式间切换。
 - 点击右下角复制按钮，一键复制完整纯文本译文或结构化词卡。
 - 按 `Esc` 关闭窗口；若输入法正在拼写预编辑（preedit），`Esc` 会先取消输入法组合而不关窗。
 
@@ -94,7 +101,7 @@ window-rule {
 
 binds {
 	Mod+T { spawn "glossa"; }
-	Mod+Shift+T { spawn "glossa" "--from-primary"; }
+	Mod+Shift+T { spawn "glossa" "--from-selection"; }
 }
 ```
 
@@ -120,7 +127,7 @@ cargo test -- --ignored
 
 ## 上游服务说明
 
-`glossa` 面向单机个人日常低频阅读。程序仅将你主动触发翻译的文本直连发送至以下上游服务，不经过第三方代理、不做批量抓取、也不内置用户密钥。实时剪贴板监听会在本地跳过 `CLIPBOARD_STATE=sensitive` 条目，且不在 `/tmp` 写入日志。
+`glossa` 面向单机个人日常低频阅读。程序仅将你主动触发翻译的文本直连发送至以下上游服务，不经过第三方代理、不做批量抓取、也不内置用户密钥。实时剪贴板监听会在本地跳过敏感或排除标记条目（Wayland `CLIPBOARD_STATE=sensitive`；Windows 监控/历史排除格式与 UIA 密码框），且不在 `/tmp` 写入日志。
 
 - [Bilibili Index-Translate](https://index-translate.bilibili.com/)：主句译引擎。
 - [Microsoft Translator](https://www.microsoft.com/en-us/translator/)（Edge 端点）：备用句译引擎。
