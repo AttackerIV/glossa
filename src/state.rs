@@ -165,7 +165,10 @@ impl AppState {
         );
         let tmp_path = path.with_file_name(tmp_name);
         fs::write(&tmp_path, body)?;
-        fs::rename(&tmp_path, path)?;
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -208,7 +211,33 @@ mod tests {
         assert_eq!(loaded.font_size, 17.0);
         assert_eq!(loaded.watch_mode, WatchMode::Select);
 
+        // Repeated overwrite succeeds cleanly.
+        state.zoom_out();
+        state.save_to(&path).expect("overwrite save_to succeeds");
+        assert_eq!(AppState::load_from(&path).font_size, 16.0);
+
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn failed_rename_cleans_up_temporary_sibling_file() {
+        let dir = temp_state_path("rename-fail");
+        // Create a directory at the target file path so `fs::rename` fails.
+        fs::create_dir_all(&dir).unwrap();
+        let err = AppState::default().save_to(&dir);
+        assert!(err.is_err());
+
+        let parent = dir.parent().unwrap();
+        let leftover_temps: Vec<_> = fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "temporary file leaked: {leftover_temps:?}"
+        );
+        let _ = fs::remove_dir_all(parent);
     }
 
     #[test]

@@ -102,39 +102,48 @@ fn to_color(rgb: Rgb) -> Color {
 }
 
 fn build_cpui_theme(sys: &SystemTheme) -> Option<Theme> {
-    let bg_rgb = sys.background?;
-    let fg_rgb = sys.foreground?;
-    let is_dark = bg_rgb.is_dark();
+    let mut theme = if let (Some(bg_rgb), Some(fg_rgb)) = (sys.background, sys.foreground) {
+        let is_dark = sys.dark_mode.unwrap_or_else(|| bg_rgb.is_dark());
+        let mut theme = if is_dark {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
 
-    let mut theme = if is_dark {
-        Theme::dark()
+        let bg = to_color(bg_rgb);
+        let fg = to_color(fg_rgb);
+        let surface = sys
+            .surface
+            .map(to_color)
+            .unwrap_or_else(|| bg.mix(fg, 0.03));
+        let muted = bg.mix(fg, 0.07);
+        let muted_fg = fg.mix(bg, 0.38);
+        let border = sys.border.map(to_color).unwrap_or_else(|| bg.mix(fg, 0.14));
+        let border_strong = border.mix(fg, 0.18);
+
+        theme.background = bg;
+        theme.foreground = fg;
+        theme.surface = surface;
+        theme.muted = muted;
+        theme.muted_foreground = muted_fg;
+        theme.border = border;
+        theme.border_strong = border_strong;
+        theme.secondary = bg.mix(fg, 0.10);
+        theme.secondary_foreground = fg;
+        theme.tooltip = fg;
+        theme.tooltip_foreground = bg;
+        theme
+    } else if sys.dark_mode.is_some() || sys.accent.is_some() {
+        if sys.dark_mode.unwrap_or(false) {
+            Theme::dark()
+        } else {
+            Theme::light()
+        }
     } else {
-        Theme::light()
+        return None;
     };
 
-    let bg = to_color(bg_rgb);
-    let fg = to_color(fg_rgb);
-    let surface = sys
-        .surface
-        .map(to_color)
-        .unwrap_or_else(|| bg.mix(fg, 0.03));
-    let muted = bg.mix(fg, 0.07);
-    let muted_fg = fg.mix(bg, 0.38);
-    let border = sys.border.map(to_color).unwrap_or_else(|| bg.mix(fg, 0.14));
-    let border_strong = border.mix(fg, 0.18);
-
-    theme.background = bg;
-    theme.foreground = fg;
-    theme.surface = surface;
-    theme.muted = muted;
-    theme.muted_foreground = muted_fg;
-    theme.border = border;
-    theme.border_strong = border_strong;
-    theme.secondary = bg.mix(fg, 0.10);
-    theme.secondary_foreground = fg;
-    theme.tooltip = fg;
-    theme.tooltip_foreground = bg;
-
+    let fg = theme.foreground;
     if let Some(accent) = sys.accent.map(to_color) {
         theme.accent = accent;
         theme.accent_hover = accent.mix(fg, 0.12);
@@ -424,7 +433,7 @@ impl GlossaApp {
     fn dispatch_launch_request(&mut self, request: LaunchRequest) {
         match request {
             LaunchRequest::Open => {}
-            LaunchRequest::FromPrimary => self.spawn_selection_read(SelectionSource::Primary),
+            LaunchRequest::FromSelection => self.spawn_selection_read(SelectionSource::Selection),
             LaunchRequest::FromClipboard => self.spawn_selection_read(SelectionSource::Clipboard),
             LaunchRequest::Text(text) => self.enqueue_translation(text),
         }
@@ -436,7 +445,7 @@ impl GlossaApp {
         let tx = self.trigger_tx.clone();
         let waker_slot = Arc::clone(&self.worker_waker);
         let fallback =
-            if source == SelectionSource::Primary && self.effective_watch_mode().is_select() {
+            if source == SelectionSource::Selection && self.effective_watch_mode().is_select() {
                 self.watch_handle
                     .as_ref()
                     .map(WatchHandle::cleared_fallback)
@@ -580,9 +589,9 @@ impl App for GlossaApp {
                     self.initial_request = None;
                     Some(SelectionSource::Clipboard)
                 }
-                Some(LaunchRequest::FromPrimary) if mode == WatchMode::Select => {
+                Some(LaunchRequest::FromSelection) if mode == WatchMode::Select => {
                     self.initial_request = None;
-                    Some(SelectionSource::Primary)
+                    Some(SelectionSource::Selection)
                 }
                 _ => None,
             };
@@ -1165,5 +1174,59 @@ fn wake(slot: &Arc<Mutex<Option<Waker>>>) {
         if let Some(waker) = guard.as_ref() {
             waker.wake();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_cpui_theme_returns_none_for_empty_system_theme() {
+        assert!(build_cpui_theme(&SystemTheme::default()).is_none());
+    }
+
+    #[test]
+    fn build_cpui_theme_supports_dark_mode_and_accent_override_without_full_palette() {
+        let accent = Rgb::new(0x00, 0x78, 0xD4);
+        let theme = build_cpui_theme(&SystemTheme {
+            dark_mode: Some(true),
+            accent: Some(accent),
+            ..SystemTheme::default()
+        })
+        .expect("accent + dark_mode should produce theme");
+
+        assert_eq!(theme.background, Theme::dark().background);
+        assert_eq!(theme.foreground, Theme::dark().foreground);
+        assert_eq!(theme.accent, to_color(accent));
+        assert_eq!(theme.ring, to_color(accent).alpha(0.32));
+        assert_eq!(theme.selection, to_color(accent).alpha(0.24));
+
+        let light = build_cpui_theme(&SystemTheme {
+            dark_mode: Some(false),
+            accent: Some(accent),
+            ..SystemTheme::default()
+        })
+        .expect("light mode + accent should produce theme");
+        assert_eq!(light.background, Theme::light().background);
+        assert_eq!(light.accent, to_color(accent));
+    }
+
+    #[test]
+    fn build_cpui_theme_preserves_full_palette_overrides() {
+        let bg = Rgb::new(0x1E, 0x1E, 0x2E);
+        let fg = Rgb::new(0xCD, 0xD6, 0xF4);
+        let accent = Rgb::new(0x89, 0xB4, 0xFA);
+        let theme = build_cpui_theme(&SystemTheme {
+            background: Some(bg),
+            foreground: Some(fg),
+            accent: Some(accent),
+            ..SystemTheme::default()
+        })
+        .expect("full palette should produce theme");
+
+        assert_eq!(theme.background, to_color(bg));
+        assert_eq!(theme.foreground, to_color(fg));
+        assert_eq!(theme.accent, to_color(accent));
     }
 }

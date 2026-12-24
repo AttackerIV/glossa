@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 /// Hard cap on a single clipboard frame read by `--frame-stdin` (64 KiB).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// How long an unsettled selection auto-cleared by `--paste-once` remains
-/// recoverable for an explicit forwarded `--from-primary` request.
+/// recoverable for an explicit forwarded `--from-selection` request.
 const RECENT_CLEAR_TTL: Duration = Duration::from_secs(5);
 
 /// Resolves `$XDG_STATE_HOME/glossa/state.toml` per XDG Base Directory Specification.
@@ -100,7 +100,7 @@ fn read_selection_cancellable(
     }
     let mut cmd = Command::new("wl-paste");
     cmd.args(["--no-newline", "--type", "text/plain;charset=utf-8"]);
-    if matches!(source, SelectionSource::Primary) {
+    if matches!(source, SelectionSource::Selection) {
         cmd.arg("--primary");
     }
     let mut child = cmd
@@ -418,7 +418,7 @@ pub(super) fn start_watch(
                             // selecting in another app does not drop the external selection.
                             // Track `pending_unsettled` even when focused so an immediate
                             // `Clear` from `wl-copy --primary --paste-once` remains
-                            // recoverable for an explicit forwarded `--from-primary`.
+                            // recoverable for an explicit forwarded `--from-selection`.
                             if window_focused.load(Ordering::Relaxed) {
                                 if !startup_seed.consume_if_matches(&normalized) {
                                     cleared_thread.clear();
@@ -635,6 +635,7 @@ fn parse_gtk_css(css: &str) -> SystemTheme {
         |keys: &[&str]| -> Option<Rgb> { keys.iter().find_map(|key| resolve_color(&raw, key, 0)) };
 
     SystemTheme {
+        dark_mode: None,
         background: lookup(&["window_bg_color", "theme_bg_color", "view_bg_color"]),
         foreground: lookup(&["window_fg_color", "theme_fg_color", "view_fg_color"]),
         surface: lookup(&[

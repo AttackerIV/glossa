@@ -18,8 +18,8 @@ pub enum CliAction {
 pub enum LaunchRequest {
     /// Open or focus the window without triggering an immediate translation.
     Open,
-    /// One-Shot Trigger: read the desktop primary selection and translate it.
-    FromPrimary,
+    /// One-Shot Trigger: read the highlighted selection and translate it.
+    FromSelection,
     /// One-Shot Trigger: read the desktop clipboard and translate it.
     FromClipboard,
     /// One-Shot Trigger: translate the supplied text directly.
@@ -41,7 +41,7 @@ impl fmt::Display for CliError {
             Self::UnknownOption(opt) => write!(f, "unknown option '{opt}' (try --help)"),
             Self::ConflictingTriggers => write!(
                 f,
-                "cannot combine multiple trigger options (--from-primary, --from-clipboard, --text)"
+                "cannot combine multiple trigger options (--from-selection, --from-clipboard, --text)"
             ),
         }
     }
@@ -58,7 +58,7 @@ USAGE:
   glossa [OPTIONS] [TEXT...]
 
 OPTIONS:
-  --from-primary      Translate current Wayland primary selection (One-Shot Trigger)
+  --from-selection    Translate current highlighted selection (One-Shot Trigger)
   --from-clipboard    Translate current clipboard text (One-Shot Trigger)
   --text <TEXT>       Translate supplied text directly (One-Shot Trigger)
   -h, --help          Show this help message and exit
@@ -93,7 +93,7 @@ where
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
             "--frame-stdin" => return Ok(CliAction::FrameStdin),
-            "--from-primary" => set_trigger(&mut trigger, LaunchRequest::FromPrimary)?,
+            "--from-selection" => set_trigger(&mut trigger, LaunchRequest::FromSelection)?,
             "--from-clipboard" => set_trigger(&mut trigger, LaunchRequest::FromClipboard)?,
             "--text" => {
                 let value = iter.next().ok_or(CliError::MissingValue("--text"))?;
@@ -147,8 +147,8 @@ mod tests {
         assert_eq!(parse_args(["--version"]), Ok(CliAction::Version));
         assert_eq!(parse_args(["--frame-stdin"]), Ok(CliAction::FrameStdin));
         assert_eq!(
-            parse_args(["--from-primary"]),
-            Ok(CliAction::Run(LaunchRequest::FromPrimary))
+            parse_args(["--from-selection"]),
+            Ok(CliAction::Run(LaunchRequest::FromSelection))
         );
         assert_eq!(
             parse_args(["--from-clipboard"]),
@@ -191,12 +191,18 @@ mod tests {
             Err(CliError::MissingValue("--text"))
         );
         assert_eq!(
-            parse_args(["--from-primary", "--from-clipboard"]),
+            parse_args(["--from-primary"]),
+            Err(CliError::UnknownOption("--from-primary".into()))
+        );
+        assert_eq!(
+            parse_args(["--from-selection", "--from-clipboard"]),
             Err(CliError::ConflictingTriggers)
         );
         assert_eq!(
-            parse_args(["--from-primary", "hello"]),
+            parse_args(["--from-selection", "hello"]),
             Err(CliError::ConflictingTriggers)
         );
+        assert!(help_text().contains("--from-selection"));
+        assert!(!help_text().contains("--from-primary"));
     }
 }

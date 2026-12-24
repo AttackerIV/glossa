@@ -18,7 +18,7 @@ pub const SELECT_DEBOUNCE: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionSource {
     Clipboard,
-    Primary,
+    Selection,
 }
 
 /// Active live-capture mode while the window is open.
@@ -37,7 +37,7 @@ impl WatchMode {
     pub fn selection_source(self) -> SelectionSource {
         match self {
             Self::Copy => SelectionSource::Clipboard,
-            Self::Select => SelectionSource::Primary,
+            Self::Select => SelectionSource::Selection,
         }
     }
 
@@ -222,6 +222,18 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn watch_mode_maps_to_platform_neutral_selection_sources() {
+        assert_eq!(
+            WatchMode::Copy.selection_source(),
+            SelectionSource::Clipboard
+        );
+        assert_eq!(
+            WatchMode::Select.selection_source(),
+            SelectionSource::Selection
+        );
+    }
 
     #[test]
     fn echo_guard_blocks_full_and_focused_partial_self_copies_without_blocking_external_words() {

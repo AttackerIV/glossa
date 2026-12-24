@@ -23,7 +23,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 /// Handle to a recently auto-cleared selection captured by the active watcher
-/// (preserves `--paste-once` for forwarded `--from-primary` triggers).
+/// (preserves `--paste-once` for forwarded `--from-selection` triggers).
 #[derive(Clone, Default)]
 pub struct ClearedSelection {
     inner: imp::ClearedSelection,

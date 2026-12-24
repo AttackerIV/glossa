@@ -31,6 +31,7 @@ impl Rgb {
 /// Optional desktop palette and system UI font provided by the platform layer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SystemTheme {
+    pub dark_mode: Option<bool>,
     pub background: Option<Rgb>,
     pub foreground: Option<Rgb>,
     pub surface: Option<Rgb>,

@@ -434,6 +434,11 @@ mod tests {
     }
 
     #[test]
+    fn translator_client_initializes_with_system_proxy_and_rustls() {
+        assert!(Translator::new().is_ok());
+    }
+
+    #[test]
     #[ignore = "hits live network endpoints"]
     fn live_translation_and_dictionary_smoke_test() {
         let rt = tokio::runtime::Builder::new_current_thread()
