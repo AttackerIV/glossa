@@ -18,6 +18,10 @@ pub const WORDMARK_HEIGHT: f32 = 16.5;
 const PULSE_PERIOD_SECS: f32 = 1.5;
 /// Duration of the one-shot settle bloom after a result arrives.
 pub const SETTLE_BLOOM_SECS: f32 = 0.45;
+/// Duration of the one-shot sunlit page sheen across the wordmark on launch / completion.
+pub const WORDMARK_SHEEN_SECS: f32 = 0.65;
+/// Resting opacity of the quiet brand wordmark.
+const WORDMARK_REST_ALPHA: f32 = 0.60;
 /// Duration of the one-shot expanding ripple when the input slot is clicked/focused.
 pub const FOCUS_RIPPLE_SECS: f32 = 0.36;
 /// Outer bleed margin reserved around the input slot for the expanding click ripple.
@@ -43,15 +47,37 @@ pub struct InputSlotVisual {
 
 /// Paints the locked 4.8° Book-Lift pure-vector `glossa` wordmark:
 /// flat grounded `g` + vertical accent spine `l` + sunlit 4.8°-lifted `ossa`.
-pub fn paint_wordmark(p: &mut Painter<'_>, alpha: f32) {
+///
+/// When `sheen_progress` is `Some(0.0..1.0)`, sweeps a soft angled sunlit highlight
+/// across the letter paths (masked to the glyph geometry) and briefly warms the spine.
+pub fn paint_wordmark(p: &mut Painter<'_>, sheen_progress: Option<f32>) {
     let (w, h) = p.size();
     if w <= 0.0 || h <= 0.0 {
         return;
     }
     let s = (h / 45.0).min(w / 126.0);
     let theme = *p.theme();
+    let alpha = WORDMARK_REST_ALPHA;
+
+    let eased_sheen = sheen_progress.map(|raw| {
+        let t = raw.clamp(0.0, 1.0);
+        if t < 0.5 {
+            2.0 * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(2) * 0.5
+        }
+    });
+    let spine_boost = eased_sheen.map_or(0.0, |eased| {
+        let d = (eased - 0.27) / 0.22;
+        if d.abs() < 1.0 {
+            (d * std::f32::consts::FRAC_PI_2).cos().powi(2) * 0.38
+        } else {
+            0.0
+        }
+    });
+
     let ink = theme.foreground.alpha(alpha);
-    let spine = theme.accent.alpha(alpha);
+    let spine = theme.accent.alpha((alpha + 0.12 + spine_boost).min(1.0));
     let sunlit = theme.foreground.alpha(alpha * 0.68);
 
     // 1. Flat grounded `g` (resting page on desk)
@@ -66,6 +92,36 @@ pub fn paint_wordmark(p: &mut Painter<'_>, alpha: f32) {
     // 3. Sunlit `ossa` lifting at 4.8° isometric shear from the spine
     let ossa_path = build_ossa_path(s);
     p.fill_path(&ossa_path, FillRule::EvenOdd, sunlit);
+
+    // 4. Optional one-shot sunlit page sheen clipped to the vector glyphs
+    if let Some(eased) = eased_sheen {
+        let bg_luma =
+            theme.background.r * 0.299 + theme.background.g * 0.587 + theme.background.b * 0.114;
+        let is_dark = bg_luma < 0.5;
+        let white = Color::hex(0xFFFFFF);
+        let peak_color = if is_dark {
+            white
+        } else {
+            theme.accent.mix(white, 0.35)
+        };
+        let peak_alpha = if is_dark { 0.82 } else { 0.76 };
+
+        let span = 126.0 * s;
+        let cx = (-0.18 + eased * 1.36) * span;
+        let band_half = 32.0 * s;
+        let area = Rect::new(cx - band_half, 0.0, band_half * 2.0, 45.0 * s);
+        let stops = [
+            ColorStop::new(peak_color.alpha(0.0), 0.0),
+            ColorStop::new(theme.accent.alpha(0.30), 0.35),
+            ColorStop::new(peak_color.alpha(peak_alpha), 0.5),
+            ColorStop::new(theme.accent.alpha(0.30), 0.65),
+            ColorStop::new(peak_color.alpha(0.0), 1.0),
+        ];
+        let shape = GradientShape::Linear(72.0);
+        p.fill_path_gradient(&g_path, FillRule::EvenOdd, shape, &stops, area);
+        p.fill_path_gradient(&l_path, FillRule::NonZero, shape, &stops, area);
+        p.fill_path_gradient(&ossa_path, FillRule::EvenOdd, shape, &stops, area);
+    }
 }
 
 /// Paints a subpixel-antialiased filled circle using vector `Path` geometry

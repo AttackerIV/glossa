@@ -7,7 +7,7 @@
 use crate::brand::{
     paint_incipit, paint_input_slot, paint_select_mode_icon, paint_status_dot, paint_wordmark,
     DotPhase, InputSlotVisual, FOCUS_RIPPLE_SECS, INPUT_RIPPLE_BLEED, SETTLE_BLOOM_SECS,
-    WORDMARK_HEIGHT, WORDMARK_WIDTH,
+    WORDMARK_HEIGHT, WORDMARK_SHEEN_SECS, WORDMARK_WIDTH,
 };
 use cpui::{
     App, AppControl, Color, CursorIcon, Font, FontSpec, IconName, Key, Options, Shortcut, Sizing,
@@ -161,7 +161,8 @@ fn build_cpui_theme(sys: &SystemTheme) -> Option<Theme> {
 }
 
 /// Renders a compact, self-explanatory ghost icon button with zero tooltip.
-fn ghost_icon_button(ui: &mut Ui<'_>, icon: IconName, alpha: f32, disabled: bool) -> bool {
+/// Returns `(clicked, hovered)`.
+fn ghost_icon_button(ui: &mut Ui<'_>, icon: IconName, alpha: f32, disabled: bool) -> (bool, bool) {
     let theme = ui.theme();
     let icon_color = if disabled {
         theme.muted_foreground.alpha(0.22)
@@ -175,10 +176,11 @@ fn ghost_icon_button(ui: &mut Ui<'_>, icon: IconName, alpha: f32, disabled: bool
     let ((), resp) = box_ui.children_with_response(|ui| {
         ui.icon(icon).size(14.0).text_color(icon_color);
     });
-    if !disabled && resp.hovered() {
+    let hovered = !disabled && resp.hovered();
+    if hovered {
         ui.set_cursor(CursorIcon::Pointer);
     }
-    !disabled && resp.clicked()
+    (!disabled && resp.clicked(), hovered)
 }
 
 /// Renders the bottom-dock single-icon `Select` live-capture toggle (Icon A).
@@ -258,10 +260,13 @@ pub struct GlossaApp {
     status_changed_at: Instant,
     content: DisplayContent,
     copied_until: Option<Instant>,
-    hdr_hovered: bool,
-    dock_hovered: bool,
+    close_hovered: bool,
+    input_hovered: bool,
+    select_hovered: bool,
+    copy_hovered: bool,
     input_focused: bool,
     focus_ripple_started_at: Option<Instant>,
+    wordmark_sheen_started_at: Option<Instant>,
     window_focused: Arc<AtomicBool>,
     echo_guard: Arc<Mutex<EchoGuard>>,
     latest_generation: Arc<AtomicU64>,
@@ -313,10 +318,13 @@ impl GlossaApp {
             status_changed_at: Instant::now(),
             content: DisplayContent::Empty,
             copied_until: None,
-            hdr_hovered: false,
-            dock_hovered: false,
+            close_hovered: false,
+            input_hovered: false,
+            select_hovered: false,
+            copy_hovered: false,
             input_focused: false,
             focus_ripple_started_at: None,
+            wordmark_sheen_started_at: Some(Instant::now()),
             window_focused: Arc::new(AtomicBool::new(true)),
             echo_guard: Arc::new(Mutex::new(EchoGuard::new())),
             latest_generation,
@@ -387,6 +395,9 @@ impl GlossaApp {
         if self.status != next || next == StatusKind::Done || next == StatusKind::Failed {
             self.status = next;
             self.status_changed_at = Instant::now();
+            if next == StatusKind::Done {
+                self.wordmark_sheen_started_at = Some(Instant::now());
+            }
         }
     }
 
@@ -645,15 +656,36 @@ impl App for GlossaApp {
         if focus_ripple.is_none() {
             self.focus_ripple_started_at = None;
         }
-        if dot_animating || copy_active || focus_ripple.is_some() {
+        let wordmark_sheen = self.wordmark_sheen_started_at.and_then(|started| {
+            let progress = started.elapsed().as_secs_f32() / WORDMARK_SHEEN_SECS;
+            (progress < 1.0).then_some(progress)
+        });
+        if wordmark_sheen.is_none() {
+            self.wordmark_sheen_started_at = None;
+        }
+        if dot_animating || copy_active || focus_ripple.is_some() || wordmark_sheen.is_some() {
             ui.request_repaint();
         }
 
-        // Smooth whisper chrome animations (header & bottom dock).
-        let hdr_alpha = ui.animate("hdr_alpha", if self.hdr_hovered { 1.0 } else { 0.56 });
+        let has_copyable = matches!(self.content, DisplayContent::Result { .. });
+        let is_select_mode = self.effective_watch_mode().is_select();
+
+        // Per-control independent hover animations (non-interactive chrome stays quiet).
+        let close_reveal = ui.animate("close_hover", if self.close_hovered { 1.0 } else { 0.0 });
+        let close_alpha = 0.56 + 0.44 * close_reveal;
         let slot_reveal = ui.animate(
             "dock_reveal",
-            if self.input_focused || self.dock_hovered {
+            if self.input_focused || self.input_hovered {
+                1.0
+            } else {
+                0.0
+            },
+        );
+        let select_reveal = ui.animate("select_hover", if self.select_hovered { 1.0 } else { 0.0 });
+        let select_alpha = 0.42 + 0.58 * select_reveal;
+        let copy_reveal = ui.animate(
+            "copy_hover",
+            if has_copyable && self.copy_hovered {
                 1.0
             } else {
                 0.0
@@ -662,7 +694,7 @@ impl App for GlossaApp {
         let copy_alpha = if copy_active {
             1.0
         } else {
-            0.38 + 0.62 * slot_reveal
+            0.38 + 0.62 * copy_reveal
         };
         let slot_visual = InputSlotVisual {
             reveal: slot_reveal,
@@ -673,15 +705,14 @@ impl App for GlossaApp {
         self.window_focused
             .store(ui.window_focused(), Ordering::Relaxed);
 
-        let has_copyable = matches!(self.content, DisplayContent::Result { .. });
-        let is_select_mode = self.effective_watch_mode().is_select();
-        let select_alpha = 0.42 + 0.58 * slot_reveal;
         let mut close_requested = false;
         let mut submit_text: Option<String> = None;
         let mut toggle_select_clicked = false;
         let mut copy_clicked = false;
-        let mut next_hdr_hovered = false;
-        let mut next_dock_hovered = false;
+        let mut next_close_hovered = false;
+        let mut next_input_hovered = false;
+        let mut next_select_hovered = false;
+        let mut next_copy_hovered = false;
         let mut next_input_focused = false;
 
         ui.column()
@@ -693,19 +724,20 @@ impl App for GlossaApp {
             .gap(6)
             .children(|ui| {
                 // 1. Frameless whisper header: 4.8° Book-Lift vector wordmark + quiet Close.
-                let ((), hdr_resp) = ui
-                    .container(Style::row().w_fill().items_center().gap(6))
+                ui.container(Style::row().w_fill().items_center().gap(6))
                     .drag_window()
-                    .children_with_response(|ui| {
+                    .children(|ui| {
                         ui.canvas(WORDMARK_WIDTH, WORDMARK_HEIGHT)
                             .pointer_events_none()
-                            .paint(|p| paint_wordmark(p, hdr_alpha));
+                            .paint(|p| paint_wordmark(p, wordmark_sheen));
                         ui.spacer();
-                        if ghost_icon_button(ui, IconName::Close, hdr_alpha, false) {
+                        let (clicked, hovered) =
+                            ghost_icon_button(ui, IconName::Close, close_alpha, false);
+                        next_close_hovered = hovered;
+                        if clicked {
                             close_requested = true;
                         }
                     });
-                next_hdr_hovered = hdr_resp.hovered();
 
                 // 2. Main editorial viewport (Empty / Word / Prose / Error).
                 ui.scroll()
@@ -891,9 +923,8 @@ impl App for GlossaApp {
                     });
 
                 // 3. Whisper-quiet bottom dock: [dot] [blank slot] [optional select toggle] [copy]
-                let ((), dock_resp) = ui
-                    .container(Style::row().w_fill().gap(5).items_center())
-                    .children_with_response(|ui| {
+                ui.container(Style::row().w_fill().gap(5).items_center())
+                    .children(|ui| {
                         ui.canvas(16, 16)
                             .pointer_events_none()
                             .paint(|p| paint_status_dot(p, dot_phase));
@@ -915,7 +946,7 @@ impl App for GlossaApp {
                                             .w_fill()
                                             .response();
                                         if input_resp.hovered() {
-                                            next_dock_hovered = true;
+                                            next_input_hovered = true;
                                         }
                                         next_input_focused = input_resp.focused();
                                         if input_resp.submitted() {
@@ -932,15 +963,13 @@ impl App for GlossaApp {
                                     });
                             });
                         if shell_resp.hovered() {
-                            next_dock_hovered = true;
+                            next_input_hovered = true;
                         }
 
                         if self.supports_select {
                             let (clicked, hovered) =
                                 select_mode_button(ui, is_select_mode, select_alpha);
-                            if hovered {
-                                next_dock_hovered = true;
-                            }
+                            next_select_hovered = hovered;
                             if clicked {
                                 toggle_select_clicked = true;
                             }
@@ -951,22 +980,32 @@ impl App for GlossaApp {
                         } else {
                             IconName::Copy
                         };
-                        if ghost_icon_button(ui, copy_icon, copy_alpha, !has_copyable) {
+                        let (clicked, hovered) =
+                            ghost_icon_button(ui, copy_icon, copy_alpha, !has_copyable);
+                        next_copy_hovered = hovered;
+                        if clicked {
                             copy_clicked = true;
                         }
                     });
-                if dock_resp.hovered() {
-                    next_dock_hovered = true;
-                }
             });
 
         if !self.input_focused && next_input_focused {
             self.focus_ripple_started_at = Some(Instant::now());
             ui.request_repaint();
         }
-        self.hdr_hovered = next_hdr_hovered;
-        self.dock_hovered = next_dock_hovered;
+        if self.close_hovered != next_close_hovered
+            || self.input_hovered != next_input_hovered
+            || self.input_focused != next_input_focused
+            || self.select_hovered != next_select_hovered
+            || self.copy_hovered != next_copy_hovered
+        {
+            ui.request_repaint();
+        }
+        self.close_hovered = next_close_hovered;
+        self.input_hovered = next_input_hovered;
         self.input_focused = next_input_focused;
+        self.select_hovered = next_select_hovered;
+        self.copy_hovered = next_copy_hovered;
 
         if toggle_select_clicked {
             self.toggle_watch_mode();
