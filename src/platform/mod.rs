@@ -9,10 +9,17 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as imp;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows as imp;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod fallback;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use fallback as imp;
+
+mod windows_logic;
 
 use crate::clipboard::{EchoGuard, SelectionSource, WatchEvent, WatchMode};
 use crate::theme::SystemTheme;
@@ -95,6 +102,13 @@ pub fn start_watch(
         wake,
     )
     .map(|inner| WatchHandle { inner })
+}
+
+/// Attaches the process to its parent console on Windows GUI-subsystem builds
+/// so CLI output (`--help`, `--version`, errors, `GLOSSA_DEBUG=1`) is visible
+/// when invoked from a terminal. No-op on other platforms.
+pub fn attach_parent_console() {
+    imp::attach_parent_console();
 }
 
 /// Runs the internal `--frame-stdin` helper mode used by Linux Wayland clipboard watching.

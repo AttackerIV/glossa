@@ -170,6 +170,8 @@ fn parse_selection_bytes(bytes: &[u8]) -> Option<String> {
     Some(normalized)
 }
 
+pub(super) fn attach_parent_console() {}
+
 /// Bounded length-prefixed framer run via `wl-paste --watch glossa --frame-stdin`.
 pub(super) fn run_frame_stdin() -> io::Result<()> {
     let state = std::env::var("CLIPBOARD_STATE").ok();

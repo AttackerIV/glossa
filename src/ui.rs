@@ -10,8 +10,8 @@ use crate::brand::{
     WORDMARK_HEIGHT, WORDMARK_SHEEN_SECS, WORDMARK_WIDTH,
 };
 use cpui::{
-    App, AppControl, Color, CursorIcon, Font, FontSpec, IconName, Key, Options, Shortcut, Sizing,
-    Style, Theme, Ui, Waker, Window,
+    App, AppControl, Bitmap, Color, CursorIcon, Font, FontSpec, IconName, Key, Options, Shortcut,
+    Sizing, Style, Theme, Ui, Waker, Window,
 };
 use cpui_desktop::SingleInstance;
 use futures_util::{pin_mut, select_biased, FutureExt};
@@ -77,6 +77,13 @@ enum DisplayContent {
     Error(String),
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/io.github.attackeriv.glossa.png");
+
+/// Decodes the embedded 64×64 PNG application icon for window/taskbar branding.
+fn app_icon_bitmap() -> Option<Bitmap> {
+    Bitmap::from_png(APP_ICON_PNG).ok()
+}
+
 /// Builds the initial `cpui::Options` from persisted **App State** and
 /// optional platform desktop palette/font overrides.
 pub fn window_options(state: &AppState) -> Options {
@@ -86,6 +93,10 @@ pub fn window_options(state: &AppState) -> Options {
         .min_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         .decorations(false)
         .always_on_top(true);
+
+    if let Some(icon) = app_icon_bitmap() {
+        options = options.icon(icon);
+    }
 
     let system = platform::load_system_theme();
     if let Some(theme) = build_cpui_theme(&system) {
@@ -1180,6 +1191,12 @@ fn wake(slot: &Arc<Mutex<Option<Waker>>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_to_64x64_bitmap() {
+        let icon = app_icon_bitmap().expect("embedded PNG icon should decode");
+        assert_eq!(icon.size(), (64, 64));
+    }
 
     #[test]
     fn build_cpui_theme_returns_none_for_empty_system_theme() {

@@ -3,6 +3,8 @@
 //! Dispatches `--help`, `--version`, and `--frame-stdin` immediately before
 //! initializing single-instance IPC or the CPUI event loop.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod brand;
 mod ui;
 
@@ -13,13 +15,19 @@ use glossa::state::AppState;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if glossa::debug::is_enabled() {
+        platform::attach_parent_console();
+    }
+
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let request = match parse_args(raw_args) {
         Ok(CliAction::Help) => {
+            platform::attach_parent_console();
             print!("{}", help_text());
             return ExitCode::SUCCESS;
         }
         Ok(CliAction::Version) => {
+            platform::attach_parent_console();
             println!("glossa {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
@@ -32,6 +40,7 @@ fn main() -> ExitCode {
         }
         Ok(CliAction::Run(req)) => req,
         Err(err) => {
+            platform::attach_parent_console();
             eprintln!("glossa: {err}");
             return ExitCode::from(2);
         }
