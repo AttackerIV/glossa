@@ -129,3 +129,29 @@ pub fn attach_parent_console() {
 pub fn run_frame_stdin() -> io::Result<()> {
     imp::run_frame_stdin()
 }
+
+/// Returns `true` when `GLOSSA_NO_WATCH` disables live clipboard/selection watching.
+pub(super) fn watch_disabled() -> bool {
+    watch_disabled_value(std::env::var("GLOSSA_NO_WATCH").ok().as_deref())
+}
+
+fn watch_disabled_value(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "TRUE" | "yes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_disabled_accepts_expected_truthy_values() {
+        assert!(!watch_disabled_value(None));
+        assert!(!watch_disabled_value(Some("")));
+        assert!(!watch_disabled_value(Some("0")));
+        assert!(!watch_disabled_value(Some("false")));
+        assert!(watch_disabled_value(Some("1")));
+        assert!(watch_disabled_value(Some("true")));
+        assert!(watch_disabled_value(Some("TRUE")));
+        assert!(watch_disabled_value(Some("yes")));
+    }
+}

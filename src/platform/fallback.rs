@@ -1,5 +1,4 @@
-//! Fallback platform implementation for non-Linux targets until dedicated
-//! `macos.rs` / `windows.rs` adapters are added.
+//! Fallback platform implementation for targets other than Linux and Windows.
 
 use crate::cli::LaunchRequest;
 use crate::clipboard::{EchoGuard, SelectionSource, WatchEvent, WatchMode};
@@ -30,15 +29,6 @@ impl WatchHandle {
 }
 
 pub(super) fn state_file_path() -> Option<PathBuf> {
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        if !local_app_data.is_empty() {
-            return Some(
-                PathBuf::from(local_app_data)
-                    .join("glossa")
-                    .join("state.toml"),
-            );
-        }
-    }
     let home = std::env::var_os("HOME")?;
     if home.is_empty() {
         return None;

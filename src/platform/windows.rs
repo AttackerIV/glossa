@@ -7,27 +7,28 @@
 //! capture.
 
 use super::windows_logic::{
-    capture_selection_with_backend, decode_utf16_clipboard_units, normalize_bounded_selection,
+    capture_selection_with_backend, classify_uia_selection, decode_utf16_clipboard_units,
     resolve_local_app_data_state_path, rewrite_windows_launch_request, should_ignore_sequence,
     system_theme_from_registry, ClipboardPrivacyFlags, MouseEvent, MouseGestureTracker,
     MouseThresholds, SelectionBackend, UiaOutcome, MAX_CLIPBOARD_BYTES,
 };
 use crate::cli::LaunchRequest;
 use crate::clipboard::{
-    EchoGuard, SelectionSource, StartupSeed, WatchEvent, WatchMode, MAX_WATCH_CHARS,
+    run_trailing_debounce, DebounceInput, EchoGuard, SelectionSource, WatchEvent, WatchMode,
+    MAX_WATCH_CHARS, SELECT_DEBOUNCE,
 };
 use crate::theme::SystemTheme;
 use std::ffi::c_void;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, ERROR_SUCCESS, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_SUCCESS, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -36,12 +37,10 @@ use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-    RemoveClipboardFormatListener, SetClipboardData,
+    RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
-};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
@@ -51,16 +50,16 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_C, VK_CONTROL,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowThreadProcessId, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
     PostThreadMessageW, RegisterClassW, SetWindowLongPtrW, SetWindowsHookExW, UnhookWindowsHookEx,
-    CURSORINFO, CURSOR_SHOWING, GWLP_USERDATA, HWND_MESSAGE, IDC_IBEAM, MSG, MSLLHOOKSTRUCT,
-    PM_NOREMOVE, SM_CXDOUBLECLK, SM_CXDRAG, SM_CYDOUBLECLK, SM_CYDRAG, WH_MOUSE_LL,
+    CURSORINFO, CURSOR_SHOWING, GWLP_USERDATA, HCURSOR, HWND_MESSAGE, IDC_IBEAM, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDOUBLECLK, SM_CXDRAG, SM_CYDOUBLECLK, SM_CYDRAG, WH_MOUSE_LL,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WNDCLASSW,
 };
@@ -69,8 +68,10 @@ const CLIPBOARD_CLASS_NAME: PCWSTR = w!("GlossaClipboardWatcher");
 const OPEN_CLIPBOARD_RETRIES: usize = 8;
 const OPEN_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(12);
 const UIA_TIMEOUT: Duration = Duration::from_millis(250);
+const UIA_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_UIA_ANCESTOR_DEPTH: usize = 12;
 const CTRL_C_POLL_TIMEOUT: Duration = Duration::from_millis(220);
+const CTRL_C_ZERO_SEQ_WAIT: Duration = Duration::from_millis(80);
 const CTRL_C_POLL_STEP: Duration = Duration::from_millis(10);
 /// Neutral unassigned virtual key injected before releasing Alt/Win modifiers
 /// to prevent Windows from activating menu bars or the Start menu.
@@ -89,13 +90,26 @@ impl ClearedSelection {
     }
 }
 
+/// `Send` wrapper for a Win32 window handle stored inside watcher state.
+#[derive(Clone, Copy)]
+struct SendHwnd(HWND);
+// SAFETY: `PostMessageW` accepts an `HWND` created on another thread.
+unsafe impl Send for SendHwnd {}
+
+/// `Send` wrapper for a shared Win32 cursor handle (`IDC_IBEAM`).
+#[derive(Clone, Copy)]
+struct SendCursor(HCURSOR);
+// SAFETY: Standard system cursor handles loaded via `LoadCursorW(None, ...)`
+// are immutable process-wide handles safe to share across threads.
+unsafe impl Send for SendCursor {}
+
 enum WatchResources {
     Copy {
-        hwnd_raw: usize,
+        hwnd: Option<SendHwnd>,
         thread: Option<JoinHandle<()>>,
     },
     Select {
-        hook_tid: u32,
+        hook_tid: Option<u32>,
         hook_thread: Option<JoinHandle<()>>,
         worker_thread: Option<JoinHandle<()>>,
     },
@@ -113,13 +127,11 @@ impl WatchHandle {
             return;
         };
         match &mut *res {
-            WatchResources::Copy { hwnd_raw, thread } => {
-                if *hwnd_raw != 0 {
-                    let hwnd = HWND(*hwnd_raw as *mut c_void);
+            WatchResources::Copy { hwnd, thread } => {
+                if let Some(SendHwnd(window)) = hwnd.take() {
                     unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
-                    *hwnd_raw = 0;
                 }
                 if let Some(handle) = thread.take() {
                     let _ = handle.join();
@@ -131,11 +143,10 @@ impl WatchHandle {
                 worker_thread,
             } => {
                 clear_active_mouse_hook();
-                if *hook_tid != 0 {
+                if let Some(tid) = hook_tid.take() {
                     unsafe {
-                        let _ = PostThreadMessageW(*hook_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
                     }
-                    *hook_tid = 0;
                 }
                 if let Some(handle) = hook_thread.take() {
                     let _ = handle.join();
@@ -172,16 +183,16 @@ pub(super) fn load_system_theme() -> SystemTheme {
 }
 
 pub(super) fn supports_selection_watch() -> bool {
-    true
+    !super::watch_disabled()
 }
 
 pub(super) fn read_selection(source: SelectionSource) -> Option<String> {
     match source {
-        SelectionSource::Clipboard => match read_clipboard_text(None) {
-            ClipboardRead::Text(text) => Some(text),
-            ClipboardRead::EmptyOrSkipped => None,
-        },
-        SelectionSource::Selection => capture_foreground_selection(None),
+        SelectionSource::Clipboard => read_clipboard_text(None),
+        SelectionSource::Selection => {
+            let uia = UiaClient::new();
+            capture_foreground_selection(None, uia.as_ref())
+        }
     }
 }
 
@@ -189,7 +200,10 @@ pub(super) fn prepare_launch_request(
     request: LaunchRequest,
     raw_args: Vec<String>,
 ) -> (LaunchRequest, Vec<String>) {
-    rewrite_windows_launch_request(request, raw_args, || capture_foreground_selection(None))
+    rewrite_windows_launch_request(request, raw_args, || {
+        let uia = UiaClient::new();
+        capture_foreground_selection(None, uia.as_ref())
+    })
 }
 
 pub(super) fn start_watch(
@@ -201,7 +215,16 @@ pub(super) fn start_watch(
     on_event: Sender<WatchEvent>,
     wake: impl Fn() + Send + 'static,
 ) -> Option<WatchHandle> {
-    if watch_disabled_by_env() {
+    if super::watch_disabled() {
+        if initial_trigger == Some(SelectionSource::Clipboard) {
+            let _ = thread::Builder::new()
+                .name("glossa-win-clipboard-once".into())
+                .spawn(move || {
+                    if let Some(text) = read_clipboard_text(None) {
+                        emit_watch_event(&on_event, &wake, text, None);
+                    }
+                });
+        }
         return None;
     }
 
@@ -234,11 +257,19 @@ pub(super) fn run_frame_stdin() -> io::Result<()> {
     Ok(())
 }
 
-fn watch_disabled_by_env() -> bool {
-    matches!(
-        std::env::var("GLOSSA_NO_WATCH").ok().as_deref(),
-        Some("1" | "true" | "TRUE" | "yes")
-    )
+fn emit_watch_event(
+    on_event: &Sender<WatchEvent>,
+    wake: &(impl Fn() + ?Sized),
+    text: String,
+    seen_generation: Option<u64>,
+) {
+    let event = WatchEvent {
+        text,
+        seen_generation,
+    };
+    if on_event.send(event).is_ok() {
+        wake();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -318,53 +349,41 @@ impl Drop for GlobalLockGuard {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ClipboardRead {
-    Text(String),
-    EmptyOrSkipped,
-}
-
 /// Safely reads normalized plain text from the Windows clipboard without
 /// triggering delayed rendering of non-text formats and while honoring standard
 /// password-manager and transient-paste exclusion markers.
-fn read_clipboard_text(stop: Option<&AtomicBool>) -> ClipboardRead {
+fn read_clipboard_text(stop: Option<&AtomicBool>) -> Option<String> {
     let cf_unicode = u32::from(CF_UNICODETEXT.0);
     // Cheap metadata check before taking the clipboard lock so image/file
     // copies never incur lock contention or delayed rendering.
     if unsafe { IsClipboardFormatAvailable(cf_unicode) }.is_err() {
-        return ClipboardRead::EmptyOrSkipped;
+        return None;
     }
 
-    let Some(_lock) = ClipboardLock::acquire(stop) else {
-        return ClipboardRead::EmptyOrSkipped;
-    };
+    let _lock = ClipboardLock::acquire(stop)?;
 
     if unsafe { IsClipboardFormatAvailable(cf_unicode) }.is_err() {
-        return ClipboardRead::EmptyOrSkipped;
+        return None;
     }
 
     let flags = inspect_privacy_flags_locked();
     if flags.should_skip() {
         crate::debug_log!("windows clipboard: skipped sensitive or excluded entry");
-        return ClipboardRead::EmptyOrSkipped;
+        return None;
     }
 
-    let Ok(handle) = (unsafe { GetClipboardData(cf_unicode) }) else {
-        return ClipboardRead::EmptyOrSkipped;
-    };
+    let handle = unsafe { GetClipboardData(cf_unicode) }.ok()?;
     let hmem = HGLOBAL(handle.0);
     if hmem.is_invalid() {
-        return ClipboardRead::EmptyOrSkipped;
+        return None;
     }
 
     let byte_len = unsafe { GlobalSize(hmem) };
     if byte_len < 2 {
-        return ClipboardRead::EmptyOrSkipped;
+        return None;
     }
 
-    let Some(guard) = (unsafe { GlobalLockGuard::lock(hmem) }) else {
-        return ClipboardRead::EmptyOrSkipped;
-    };
+    let guard = unsafe { GlobalLockGuard::lock(hmem) }?;
 
     // Never read beyond MAX_CLIPBOARD_BYTES + 2 bytes even on huge allocations.
     let cap_bytes = MAX_CLIPBOARD_BYTES + 2;
@@ -380,10 +399,7 @@ fn read_clipboard_text(stop: Option<&AtomicBool>) -> ClipboardRead {
         }
     }
 
-    match decode_utf16_clipboard_units(&units, truncated_allocation, MAX_CLIPBOARD_BYTES) {
-        Some(text) => ClipboardRead::Text(text),
-        None => ClipboardRead::EmptyOrSkipped,
-    }
+    decode_utf16_clipboard_units(&units, truncated_allocation, MAX_CLIPBOARD_BYTES)
 }
 
 fn inspect_privacy_flags_locked() -> ClipboardPrivacyFlags {
@@ -411,44 +427,10 @@ fn read_clipboard_dword_locked(format_id: u32) -> Option<u32> {
     Some(u32::from_le(value))
 }
 
-/// Best-effort appends non-empty `DWORD(0)` exclusion markers to the current
-/// clipboard without clearing it, and updates `SELF_WRITTEN_CLIPBOARD_SEQ`.
-fn tag_clipboard_exclusion_markers(stop: Option<&AtomicBool>) {
-    let ids = privacy_format_ids();
-    let Some(_lock) = ClipboardLock::acquire(stop) else {
-        return;
-    };
-    for fmt in [ids.exclude_monitor, ids.viewer_ignore] {
-        if fmt == 0 {
-            continue;
-        }
-        unsafe {
-            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) else {
-                continue;
-            };
-            let ptr = GlobalLock(hmem);
-            if ptr.is_null() {
-                let _ = GlobalFree(Some(hmem));
-                continue;
-            }
-            std::ptr::write_unaligned(ptr.cast::<u32>(), 0u32);
-            let _ = GlobalUnlock(hmem);
-            if SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_err() {
-                let _ = GlobalFree(Some(hmem));
-            }
-        }
-    }
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    if seq != 0 {
-        SELF_WRITTEN_CLIPBOARD_SEQ.store(seq, Ordering::Release);
-    }
-}
-
 struct CopyWatcherState {
     stop_flag: Arc<AtomicBool>,
     echo_guard: Arc<Mutex<EchoGuard>>,
     window_focused: Arc<AtomicBool>,
-    startup_seed: StartupSeed,
     last_seq: u32,
     on_event: Sender<WatchEvent>,
     wake: Box<dyn Fn() + Send + 'static>,
@@ -468,28 +450,15 @@ impl CopyWatcherState {
             self.last_seq = seq;
         }
 
-        match read_clipboard_text(Some(&self.stop_flag)) {
-            ClipboardRead::EmptyOrSkipped => {
-                self.startup_seed.clear();
-            }
-            ClipboardRead::Text(raw) => {
-                if self.startup_seed.take_and_matches(&raw) {
-                    return;
-                }
-                let focused = self.window_focused.load(Ordering::Relaxed);
-                let accepted = self.echo_guard.lock().ok().and_then(|mut guard| {
-                    guard.accept_watch_event(WatchMode::Copy, &raw, focused, Instant::now())
-                });
-                if let Some(text) = accepted {
-                    let event = WatchEvent {
-                        text,
-                        seen_generation: None,
-                    };
-                    if self.on_event.send(event).is_ok() {
-                        (self.wake)();
-                    }
-                }
-            }
+        let Some(raw) = read_clipboard_text(Some(&self.stop_flag)) else {
+            return;
+        };
+        let focused = self.window_focused.load(Ordering::Relaxed);
+        let accepted = self.echo_guard.lock().ok().and_then(|mut guard| {
+            guard.accept_watch_event(WatchMode::Copy, &raw, focused, Instant::now())
+        });
+        if let Some(text) = accepted {
+            emit_watch_event(&self.on_event, &*self.wake, text, None);
         }
     }
 }
@@ -516,7 +485,7 @@ fn start_copy_watch(
 ) -> Option<WatchHandle> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop_flag);
-    let (ready_tx, ready_rx) = mpsc::channel::<Option<usize>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Option<SendHwnd>>();
 
     let thread = thread::Builder::new()
         .name("glossa-win-copy-watch".into())
@@ -551,24 +520,16 @@ fn start_copy_watch(
                 return;
             };
 
+            // `AddClipboardFormatListener` never emits a synthetic initial
+            // `WM_CLIPBOARDUPDATE`, so recording `initial_seq` suppresses
+            // pre-existing clipboard contents without eagerly reading
+            // `CF_UNICODETEXT` (which can trigger delayed rendering in Office).
             let initial_seq = unsafe { GetClipboardSequenceNumber() };
-            let initial_text = match read_clipboard_text(Some(&stop_thread)) {
-                ClipboardRead::Text(text) => Some(text),
-                ClipboardRead::EmptyOrSkipped => None,
-            };
-            let startup_seed = StartupSeed::from_raw(initial_text.as_deref());
 
             if initial_trigger == Some(SelectionSource::Clipboard) {
-                if let Some(text) = initial_text {
-                    if !stop_thread.load(Ordering::Acquire)
-                        && on_event
-                            .send(WatchEvent {
-                                text,
-                                seen_generation: None,
-                            })
-                            .is_ok()
-                    {
-                        (wake)();
+                if let Some(text) = read_clipboard_text(Some(&stop_thread)) {
+                    if !stop_thread.load(Ordering::Acquire) {
+                        emit_watch_event(&on_event, &*wake, text, None);
                     }
                 }
             }
@@ -577,7 +538,6 @@ fn start_copy_watch(
                 stop_flag: Arc::clone(&stop_thread),
                 echo_guard,
                 window_focused,
-                startup_seed,
                 last_seq: initial_seq,
                 on_event,
                 wake,
@@ -594,7 +554,7 @@ fn start_copy_watch(
                 return;
             }
 
-            let _ = ready_tx.send(Some(hwnd.0 as usize));
+            let _ = ready_tx.send(Some(SendHwnd(hwnd)));
 
             let mut msg = MSG::default();
             loop {
@@ -610,10 +570,10 @@ fn start_copy_watch(
         .ok()?;
 
     match ready_rx.recv() {
-        Ok(Some(hwnd_raw)) => Some(WatchHandle {
+        Ok(Some(hwnd)) => Some(WatchHandle {
             stop_flag,
             resources: Mutex::new(WatchResources::Copy {
-                hwnd_raw,
+                hwnd: Some(hwnd),
                 thread: Some(thread),
             }),
         }),
@@ -682,28 +642,114 @@ impl Drop for ComMtaGuard {
     }
 }
 
-fn uia_worker_sender() -> Option<&'static SyncSender<Sender<UiaOutcome>>> {
-    static TX: OnceLock<Option<SyncSender<Sender<UiaOutcome>>>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Sender<UiaOutcome>>(1);
-        thread::Builder::new()
+struct ResetFlagOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ResetFlagOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct SignalDoneOnDrop(Sender<()>);
+
+impl Drop for SignalDoneOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Scoped UI Automation client owning a dedicated COM MTA worker thread.
+///
+/// Enters `COINIT_MULTITHREADED` on spawn and runs `CoUninitialize` on clean
+/// shutdown while detaching without hanging if a COM call is wedged.
+struct UiaClient {
+    tx: Option<Sender<Sender<UiaOutcome>>>,
+    in_flight: Arc<AtomicBool>,
+    done_rx: mpsc::Receiver<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl UiaClient {
+    fn new() -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<Sender<UiaOutcome>>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let in_flight_thread = Arc::clone(&in_flight);
+        let thread = thread::Builder::new()
             .name("glossa-win-uia".into())
             .spawn(move || {
+                // Declare `_done` before `_com` so `CoUninitialize` completes
+                // before shutdown completion is signalled.
+                let _done = SignalDoneOnDrop(done_tx);
                 let _com = ComMtaGuard::enter();
                 let uia: Option<IUIAutomation> =
                     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
                 while let Ok(reply) = rx.recv() {
-                    let outcome = match &uia {
-                        Some(client) => query_uia_focused_selection(client),
-                        None => UiaOutcome::Unavailable,
+                    let outcome = {
+                        let _reset = ResetFlagOnDrop(&in_flight_thread);
+                        match &uia {
+                            Some(client) => query_uia_focused_selection(client),
+                            None => UiaOutcome::Unavailable,
+                        }
                     };
                     let _ = reply.send(outcome);
                 }
             })
             .ok()?;
-        Some(tx)
-    })
-    .as_ref()
+        Some(Self {
+            tx: Some(tx),
+            in_flight,
+            done_rx,
+            thread: Some(thread),
+        })
+    }
+
+    fn query(&self) -> UiaOutcome {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return UiaOutcome::Busy;
+        }
+        let Some(tx) = &self.tx else {
+            self.in_flight.store(false, Ordering::Release);
+            return UiaOutcome::Unavailable;
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if tx.send(reply_tx).is_err() {
+            self.in_flight.store(false, Ordering::Release);
+            return UiaOutcome::Unavailable;
+        }
+        match reply_rx.recv_timeout(UIA_TIMEOUT) {
+            Ok(outcome) => outcome,
+            Err(RecvTimeoutError::Timeout) => {
+                // Keep `in_flight` set so concurrent callers immediately return
+                // `UiaOutcome::Busy` while the wedged COM call is still active.
+                UiaOutcome::Unavailable
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.in_flight.store(false, Ordering::Release);
+                UiaOutcome::Unavailable
+            }
+        }
+    }
+}
+
+impl Drop for UiaClient {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.thread.take() {
+            match self.done_rx.recv_timeout(UIA_SHUTDOWN_TIMEOUT) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                    let _ = handle.join();
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // COM is wedged; detach rather than blocking shutdown indefinitely.
+                }
+            }
+        }
+    }
 }
 
 fn query_uia_focused_selection(uia: &IUIAutomation) -> UiaOutcome {
@@ -746,13 +792,18 @@ fn query_uia_focused_selection(uia: &IUIAutomation) -> UiaOutcome {
                                 combined.push(' ');
                             }
                             combined.push_str(&piece);
-                            if combined.chars().count() > MAX_WATCH_CHARS {
-                                break;
+                            if combined.chars().count() > MAX_WATCH_CHARS
+                                && matches!(
+                                    classify_uia_selection(&combined),
+                                    Some(UiaOutcome::Oversized)
+                                )
+                            {
+                                return UiaOutcome::Oversized;
                             }
                         }
                     }
-                    if let Some(normalized) = normalize_bounded_selection(&combined) {
-                        return UiaOutcome::Text(normalized);
+                    if let Some(outcome) = classify_uia_selection(&combined) {
+                        return outcome;
                     }
                 }
             }
@@ -800,6 +851,14 @@ fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
+fn release_key_flags(vk: VIRTUAL_KEY) -> KEYBD_EVENT_FLAGS {
+    if matches!(vk, VK_RCONTROL | VK_RMENU | VK_LWIN | VK_RWIN) {
+        KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYEVENTF_KEYUP
+    }
+}
+
 fn dispatch_atomic_ctrl_c() {
     let mut inputs = Vec::with_capacity(18);
     let release_modifiers = [
@@ -822,7 +881,7 @@ fn dispatch_atomic_ctrl_c() {
     }
     for vk in release_modifiers {
         if unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0 {
-            inputs.push(key_input(vk, KEYEVENTF_KEYUP));
+            inputs.push(key_input(vk, release_key_flags(vk)));
         }
     }
 
@@ -838,6 +897,7 @@ fn dispatch_atomic_ctrl_c() {
 
 struct WinSelectionBackend<'a> {
     stop: Option<&'a AtomicBool>,
+    uia: Option<&'a UiaClient>,
 }
 
 impl SelectionBackend for WinSelectionBackend<'_> {
@@ -846,56 +906,56 @@ impl SelectionBackend for WinSelectionBackend<'_> {
     }
 
     fn read_uia_selection(&mut self) -> UiaOutcome {
-        let Some(tx) = uia_worker_sender() else {
-            return UiaOutcome::Unavailable;
-        };
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if tx.try_send(reply_tx).is_err() {
-            return UiaOutcome::Unavailable;
+        match self.uia {
+            Some(client) => client.query(),
+            None => UiaOutcome::Unavailable,
         }
-        reply_rx
-            .recv_timeout(UIA_TIMEOUT)
-            .unwrap_or(UiaOutcome::Unavailable)
     }
 
     fn read_via_ctrl_c_fallback(&mut self) -> Option<String> {
         let before_seq = unsafe { GetClipboardSequenceNumber() };
         dispatch_atomic_ctrl_c();
 
-        let deadline = Instant::now() + CTRL_C_POLL_TIMEOUT;
+        let timeout = if before_seq == 0 {
+            CTRL_C_ZERO_SEQ_WAIT
+        } else {
+            CTRL_C_POLL_TIMEOUT
+        };
+        let deadline = Instant::now() + timeout;
         let mut observed_seq = before_seq;
         while Instant::now() < deadline {
             if self.stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return None;
             }
             thread::sleep(CTRL_C_POLL_STEP);
-            let now_seq = unsafe { GetClipboardSequenceNumber() };
-            if before_seq == 0 || now_seq != before_seq {
-                observed_seq = now_seq;
-                break;
+            if before_seq != 0 {
+                let now_seq = unsafe { GetClipboardSequenceNumber() };
+                if now_seq != before_seq {
+                    observed_seq = now_seq;
+                    break;
+                }
             }
         }
 
         if before_seq != 0 && observed_seq == before_seq {
             return None;
         }
+        if before_seq == 0 {
+            observed_seq = unsafe { GetClipboardSequenceNumber() };
+        }
         if observed_seq != 0 {
             SELF_WRITTEN_CLIPBOARD_SEQ.store(observed_seq, Ordering::Release);
         }
 
-        let text = match read_clipboard_text(self.stop) {
-            ClipboardRead::Text(text) => Some(text),
-            ClipboardRead::EmptyOrSkipped => None,
-        };
-        if text.is_some() {
-            tag_clipboard_exclusion_markers(self.stop);
-        }
-        text
+        read_clipboard_text(self.stop)
     }
 }
 
-fn capture_foreground_selection(stop: Option<&AtomicBool>) -> Option<String> {
-    let mut backend = WinSelectionBackend { stop };
+fn capture_foreground_selection(
+    stop: Option<&AtomicBool>,
+    uia: Option<&UiaClient>,
+) -> Option<String> {
+    let mut backend = WinSelectionBackend { stop, uia };
     capture_selection_with_backend(&mut backend)
 }
 
@@ -905,9 +965,9 @@ fn capture_foreground_selection(stop: Option<&AtomicBool>) -> Option<String> {
 
 struct MouseHookContext {
     tracker: MouseGestureTracker,
-    ibeam_cursor_raw: usize,
+    ibeam_cursor: Option<SendCursor>,
     latest_generation: Arc<AtomicU64>,
-    gesture_tx: SyncSender<u64>,
+    debounce_tx: Sender<DebounceInput>,
 }
 
 static ACTIVE_MOUSE_HOOK: Mutex<Option<MouseHookContext>> = Mutex::new(None);
@@ -918,10 +978,10 @@ fn clear_active_mouse_hook() {
     }
 }
 
-fn current_cursor_is_ibeam(ibeam_cursor_raw: usize) -> bool {
-    if ibeam_cursor_raw == 0 {
+fn current_cursor_is_ibeam(ibeam_cursor: Option<SendCursor>) -> bool {
+    let Some(SendCursor(ibeam)) = ibeam_cursor else {
         return false;
-    }
+    };
     let mut info = CURSORINFO {
         cbSize: std::mem::size_of::<CURSORINFO>() as u32,
         ..Default::default()
@@ -929,7 +989,7 @@ fn current_cursor_is_ibeam(ibeam_cursor_raw: usize) -> bool {
     if unsafe { GetCursorInfo(&mut info) }.is_err() {
         return false;
     }
-    (info.flags.0 & CURSOR_SHOWING.0) != 0 && (info.hCursor.0 as usize) == ibeam_cursor_raw
+    (info.flags.0 & CURSOR_SHOWING.0) != 0 && info.hCursor == ibeam
 }
 
 fn system_mouse_thresholds() -> MouseThresholds {
@@ -958,7 +1018,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                 let time_ms = (*info).time;
                 if let Ok(mut slot) = ACTIVE_MOUSE_HOOK.try_lock() {
                     if let Some(ctx) = slot.as_mut() {
-                        let is_ibeam = current_cursor_is_ibeam(ctx.ibeam_cursor_raw);
+                        let is_ibeam = current_cursor_is_ibeam(ctx.ibeam_cursor);
                         let ev = match msg {
                             WM_LBUTTONDOWN => MouseEvent::LeftDown {
                                 x: pt.x,
@@ -980,7 +1040,10 @@ unsafe extern "system" fn low_level_mouse_proc(
                         };
                         if ctx.tracker.on_event(ev) {
                             let generation = ctx.latest_generation.load(Ordering::Relaxed);
-                            let _ = ctx.gesture_tx.try_send(generation);
+                            let _ = ctx.debounce_tx.send(DebounceInput::Text {
+                                text: String::new(),
+                                generation,
+                            });
                         }
                     }
                 }
@@ -998,10 +1061,8 @@ fn start_select_watch(
     wake: Box<dyn Fn() + Send + 'static>,
 ) -> Option<WatchHandle> {
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let (gesture_tx, gesture_rx) = mpsc::sync_channel::<u64>(1);
-    let ibeam_cursor_raw = unsafe { LoadCursorW(None, IDC_IBEAM) }
-        .map(|h| h.0 as usize)
-        .unwrap_or(0);
+    let (debounce_tx, debounce_rx) = mpsc::channel::<DebounceInput>();
+    let ibeam_cursor = unsafe { LoadCursorW(None, IDC_IBEAM) }.ok().map(SendCursor);
 
     {
         let Ok(mut slot) = ACTIVE_MOUSE_HOOK.lock() else {
@@ -1009,53 +1070,53 @@ fn start_select_watch(
         };
         *slot = Some(MouseHookContext {
             tracker: MouseGestureTracker::new(system_mouse_thresholds()),
-            ibeam_cursor_raw,
+            ibeam_cursor,
             latest_generation: Arc::clone(&latest_generation),
-            gesture_tx,
+            debounce_tx,
         });
     }
 
     let stop_worker = Arc::clone(&stop_flag);
+    let latest_gen_worker = Arc::clone(&latest_generation);
     let worker_thread = match thread::Builder::new()
         .name("glossa-win-select-worker".into())
         .spawn(move || {
-            while let Ok(mut seen_gen) = gesture_rx.recv() {
-                // Drain any queued newer gesture so only the latest selection runs.
-                while let Ok(newer) = gesture_rx.try_recv() {
-                    seen_gen = newer;
-                }
-                if stop_worker.load(Ordering::Acquire) {
-                    break;
+            let uia = UiaClient::new();
+            run_trailing_debounce(debounce_rx, SELECT_DEBOUNCE, |_placeholder, seen_gen| {
+                if stop_worker.load(Ordering::Acquire)
+                    || latest_gen_worker.load(Ordering::Relaxed) != seen_gen
+                {
+                    return;
                 }
                 if window_focused.load(Ordering::Relaxed) {
-                    continue;
+                    return;
                 }
-                // Brief settle delay lets the target app finalize its selection range
-                // after WM_LBUTTONUP before UIA queries it.
-                thread::sleep(Duration::from_millis(30));
-                if stop_worker.load(Ordering::Acquire) || window_focused.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let Some(raw) = capture_foreground_selection(Some(&stop_worker)) else {
-                    continue;
+                let Some(raw) = capture_foreground_selection(Some(&stop_worker), uia.as_ref())
+                else {
+                    return;
                 };
-                if stop_worker.load(Ordering::Acquire) {
-                    break;
+                if stop_worker.load(Ordering::Acquire)
+                    || latest_gen_worker.load(Ordering::Relaxed) != seen_gen
+                {
+                    return;
                 }
                 let focused = window_focused.load(Ordering::Relaxed);
                 let accepted = echo_guard.lock().ok().and_then(|mut guard| {
+                    if stop_worker.load(Ordering::Acquire)
+                        || latest_gen_worker.load(Ordering::Relaxed) != seen_gen
+                    {
+                        return None;
+                    }
                     guard.accept_watch_event(WatchMode::Select, &raw, focused, Instant::now())
                 });
                 if let Some(text) = accepted {
-                    let event = WatchEvent {
-                        text,
-                        seen_generation: Some(seen_gen),
-                    };
-                    if on_event.send(event).is_ok() {
-                        (wake)();
+                    if !stop_worker.load(Ordering::Acquire)
+                        && latest_gen_worker.load(Ordering::Relaxed) == seen_gen
+                    {
+                        emit_watch_event(&on_event, &*wake, text, Some(seen_gen));
                     }
                 }
-            }
+            });
         }) {
         Ok(handle) => handle,
         Err(_) => {
@@ -1113,7 +1174,7 @@ fn start_select_watch(
         Ok(Some(hook_tid)) => Some(WatchHandle {
             stop_flag,
             resources: Mutex::new(WatchResources::Select {
-                hook_tid,
+                hook_tid: Some(hook_tid),
                 hook_thread: Some(hook_thread),
                 worker_thread: Some(worker_thread),
             }),

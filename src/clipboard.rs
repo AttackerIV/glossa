@@ -60,6 +60,15 @@ pub fn normalize_text(input: &str) -> String {
     input.split_whitespace().collect::<Vec<&str>>().join(" ")
 }
 
+/// Normalizes captured clipboard or selection text and enforces `MAX_WATCH_CHARS`.
+pub fn normalize_bounded_selection(raw: &str) -> Option<String> {
+    let normalized = normalize_text(raw);
+    if normalized.is_empty() || normalized.chars().count() > MAX_WATCH_CHARS {
+        return None;
+    }
+    Some(normalized)
+}
+
 /// Event emitted by a live clipboard/selection watcher to the UI shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchEvent {
@@ -181,6 +190,17 @@ impl EchoGuard {
         self.last_output = normalize_text(output_plain);
     }
 
+    /// Records an accepted input query (for example, a forwarded `--text`
+    /// trigger) so a concurrent clipboard update for the same normalized text
+    /// within `DUPLICATE_WINDOW` does not emit a second watch event.
+    pub fn record_input(&mut self, raw_text: &str, now: Instant) {
+        let Some(normalized) = normalize_bounded_selection(raw_text) else {
+            return;
+        };
+        self.last_text = normalized;
+        self.last_text_at = Some(now);
+    }
+
     /// Returns normalized text if `raw_text` should trigger a fresh translation.
     pub fn accept_watch_event(
         &mut self,
@@ -222,6 +242,63 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn normalize_bounded_selection_trims_and_enforces_limit() {
+        assert_eq!(normalize_bounded_selection(""), None);
+        assert_eq!(normalize_bounded_selection("   \t\r\n  "), None);
+        assert_eq!(
+            normalize_bounded_selection("  hello\t\nworld  "),
+            Some("hello world".into())
+        );
+
+        let exact = "a".repeat(MAX_WATCH_CHARS);
+        assert_eq!(normalize_bounded_selection(&exact), Some(exact.clone()));
+        let too_long = format!("{exact}a");
+        assert_eq!(normalize_bounded_selection(&too_long), None);
+    }
+
+    #[test]
+    fn echo_guard_record_input_suppresses_watch_duplicate_within_window() {
+        let mut guard = EchoGuard::new();
+        let t0 = Instant::now();
+
+        guard.record_input("  marginal   gloss ", t0);
+        assert_eq!(
+            guard.accept_watch_event(
+                WatchMode::Copy,
+                "marginal gloss",
+                false,
+                t0 + Duration::from_millis(200)
+            ),
+            None
+        );
+        assert_eq!(
+            guard.accept_watch_event(
+                WatchMode::Copy,
+                "marginal gloss",
+                false,
+                t0 + DUPLICATE_WINDOW + Duration::from_millis(1)
+            ),
+            Some("marginal gloss".into())
+        );
+
+        // Oversized or empty inputs must not overwrite the previous dedup record.
+        guard.record_input("   ", t0 + Duration::from_secs(5));
+        guard.record_input(
+            &"x".repeat(MAX_WATCH_CHARS + 1),
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(
+            guard.accept_watch_event(
+                WatchMode::Copy,
+                "marginal gloss",
+                false,
+                t0 + DUPLICATE_WINDOW + Duration::from_millis(200)
+            ),
+            None
+        );
+    }
 
     #[test]
     fn watch_mode_maps_to_platform_neutral_selection_sources() {

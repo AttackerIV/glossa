@@ -16,7 +16,7 @@ use cpui::{
 use cpui_desktop::SingleInstance;
 use futures_util::{pin_mut, select_biased, FutureExt};
 use glossa::cli::{parse_args, CliAction, LaunchRequest};
-use glossa::clipboard::{EchoGuard, SelectionSource, WatchEvent, WatchMode};
+use glossa::clipboard::{normalize_text, EchoGuard, SelectionSource, WatchEvent, WatchMode};
 use glossa::platform::{self, WatchHandle};
 use glossa::state::{AppState, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use glossa::theme::{Rgb, SystemTheme};
@@ -278,6 +278,7 @@ pub struct GlossaApp {
     input: String,
     status: StatusKind,
     status_changed_at: Instant,
+    in_flight_query: Option<String>,
     content: DisplayContent,
     copied_until: Option<Instant>,
     close_hovered: bool,
@@ -336,6 +337,7 @@ impl GlossaApp {
             input: String::new(),
             status: StatusKind::Waiting,
             status_changed_at: Instant::now(),
+            in_flight_query: None,
             content: DisplayContent::Empty,
             copied_until: None,
             close_hovered: false,
@@ -389,9 +391,9 @@ impl GlossaApp {
             watch_tx,
             move || waker.wake(),
         );
-        if self.watch_handle.is_some() {
-            self.watch_rx = Some(watch_rx);
-        }
+        // Retain `watch_rx` even if `start_watch` returns `None`, because a
+        // disabled watcher can still deliver a one-shot initial trigger.
+        self.watch_rx = Some(watch_rx);
     }
 
     fn toggle_watch_mode(&mut self) {
@@ -426,6 +428,17 @@ impl GlossaApp {
         if trimmed.is_empty() {
             return;
         }
+        let normalized = normalize_text(trimmed);
+        if should_skip_duplicate_in_flight(
+            self.status,
+            self.in_flight_query.as_deref(),
+            &normalized,
+        ) {
+            return;
+        }
+        if let Ok(mut guard) = self.echo_guard.lock() {
+            guard.record_input(&normalized, Instant::now());
+        }
         let gen = self.latest_generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.copied_until = None;
         let job = TranslationJob {
@@ -433,8 +446,12 @@ impl GlossaApp {
             text: trimmed.to_owned(),
         };
         match &self.worker_tx {
-            Some(tx) if tx.send(Some(job)).is_ok() => self.set_status(StatusKind::Working),
+            Some(tx) if tx.send(Some(job)).is_ok() => {
+                self.in_flight_query = Some(normalized);
+                self.set_status(StatusKind::Working);
+            }
             _ => {
+                self.in_flight_query = None;
                 self.content = DisplayContent::Error("translation worker stopped".to_owned());
                 self.set_status(StatusKind::Failed);
             }
@@ -509,10 +526,12 @@ impl GlossaApp {
                     if let Ok(mut guard) = self.echo_guard.lock() {
                         guard.record_output(&plain);
                     }
+                    self.in_flight_query = None;
                     self.content = DisplayContent::Result { query, result };
                     self.set_status(StatusKind::Done);
                 }
                 WorkerUpdate::Failed(gen, msg) if gen == current_gen => {
+                    self.in_flight_query = None;
                     self.content = DisplayContent::Error(msg);
                     self.set_status(StatusKind::Failed);
                 }
@@ -1180,6 +1199,14 @@ fn spawn_worker(
         .map_err(|err| format!("failed to spawn translation worker: {err}"))
 }
 
+fn should_skip_duplicate_in_flight(
+    status: StatusKind,
+    in_flight_query: Option<&str>,
+    incoming_normalized: &str,
+) -> bool {
+    status == StatusKind::Working && in_flight_query == Some(incoming_normalized)
+}
+
 fn wake(slot: &Arc<Mutex<Option<Waker>>>) {
     if let Ok(guard) = slot.lock() {
         if let Some(waker) = guard.as_ref() {
@@ -1191,6 +1218,30 @@ fn wake(slot: &Arc<Mutex<Option<Waker>>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_in_flight_query_is_skipped_only_while_working() {
+        assert!(should_skip_duplicate_in_flight(
+            StatusKind::Working,
+            Some("marginal gloss"),
+            "marginal gloss"
+        ));
+        assert!(!should_skip_duplicate_in_flight(
+            StatusKind::Working,
+            Some("marginal gloss"),
+            "other text"
+        ));
+        assert!(!should_skip_duplicate_in_flight(
+            StatusKind::Done,
+            Some("marginal gloss"),
+            "marginal gloss"
+        ));
+        assert!(!should_skip_duplicate_in_flight(
+            StatusKind::Working,
+            None,
+            "marginal gloss"
+        ));
+    }
 
     #[test]
     fn embedded_app_icon_decodes_to_64x64_bitmap() {

@@ -52,6 +52,7 @@ fn main() -> ExitCode {
         Ok(Acquired::Held(instance)) => instance,
         Ok(Acquired::Forwarded) => return ExitCode::SUCCESS,
         Err(err) => {
+            platform::attach_parent_console();
             eprintln!("glossa: single-instance error: {err}");
             return ExitCode::FAILURE;
         }
@@ -62,12 +63,14 @@ fn main() -> ExitCode {
     let app = match ui::GlossaApp::new(instance, state, request) {
         Ok(app) => app,
         Err(err) => {
+            platform::attach_parent_console();
             eprintln!("glossa: startup error: {err}");
             return ExitCode::FAILURE;
         }
     };
 
     if let Err(err) = cpui::run(options, app) {
+        platform::attach_parent_console();
         eprintln!("glossa: UI error: {err}");
         return ExitCode::FAILURE;
     }

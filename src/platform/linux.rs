@@ -3,8 +3,8 @@
 
 use crate::cli::LaunchRequest;
 use crate::clipboard::{
-    normalize_text, run_trailing_debounce, DebounceInput, EchoGuard, SelectionSource, StartupSeed,
-    WatchEvent, WatchMode, MAX_WATCH_CHARS, SELECT_DEBOUNCE,
+    normalize_bounded_selection, run_trailing_debounce, DebounceInput, EchoGuard, SelectionSource,
+    StartupSeed, WatchEvent, WatchMode, SELECT_DEBOUNCE,
 };
 use crate::theme::{Rgb, SystemTheme};
 use std::collections::HashMap;
@@ -164,11 +164,7 @@ fn parse_selection_bytes(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    let normalized = normalize_text(text);
-    if normalized.is_empty() || normalized.chars().count() > MAX_WATCH_CHARS {
-        return None;
-    }
-    Some(normalized)
+    normalize_bounded_selection(text)
 }
 
 pub(super) fn prepare_launch_request(
@@ -239,7 +235,7 @@ impl Drop for WatchHandle {
 }
 
 pub(super) fn supports_selection_watch() -> bool {
-    wayland_session() && !watch_disabled()
+    wayland_session() && !super::watch_disabled()
 }
 
 pub(super) fn start_watch(
@@ -255,7 +251,7 @@ pub(super) fn start_watch(
         crate::debug_log!("WAYLAND_DISPLAY unset; skipping Wayland clipboard watch");
         return None;
     }
-    let disabled = watch_disabled();
+    let disabled = super::watch_disabled();
     let watched_source = mode.selection_source();
     let trigger_same_source = initial_trigger == Some(watched_source);
     if disabled && !trigger_same_source {
@@ -413,16 +409,14 @@ pub(super) fn start_watch(
                             if stop_thread.load(Ordering::Acquire) {
                                 break;
                             }
-                            let normalized = normalize_text(&raw);
-                            if normalized.is_empty() || normalized.chars().count() > MAX_WATCH_CHARS
-                            {
+                            let Some(normalized) = normalize_bounded_selection(&raw) else {
                                 pending_unsettled = None;
                                 cleared_thread.clear();
                                 if debounce_tx.send(DebounceInput::Cancel).is_err() {
                                     break;
                                 }
                                 continue;
-                            }
+                            };
                             // Check focus at arrival time so drags inside glossa never
                             // enter the debouncer, while clicking glossa shortly after
                             // selecting in another app does not drop the external selection.
@@ -469,11 +463,9 @@ pub(super) fn start_watch(
                             if stop_thread.load(Ordering::Acquire) {
                                 break;
                             }
-                            let normalized = normalize_text(&raw);
-                            if normalized.is_empty() || normalized.chars().count() > MAX_WATCH_CHARS
-                            {
+                            let Some(normalized) = normalize_bounded_selection(&raw) else {
                                 continue;
-                            }
+                            };
                             if startup_seed.take_and_matches(&normalized) {
                                 continue;
                             }
@@ -514,13 +506,6 @@ pub(super) fn start_watch(
         child: child_slot,
         recently_cleared,
     })
-}
-
-fn watch_disabled() -> bool {
-    matches!(
-        std::env::var("GLOSSA_NO_WATCH").ok().as_deref(),
-        Some("1" | "true")
-    )
 }
 
 fn wayland_session() -> bool {

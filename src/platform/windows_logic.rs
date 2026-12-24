@@ -8,7 +8,7 @@
 #![cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 
 use crate::cli::LaunchRequest;
-use crate::clipboard::{normalize_text, MAX_WATCH_CHARS};
+use crate::clipboard::{normalize_bounded_selection, normalize_text, MAX_WATCH_CHARS};
 use crate::theme::{Rgb, SystemTheme};
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -116,13 +116,21 @@ pub(crate) fn decode_utf16_clipboard_units(
     normalize_bounded_selection(&decoded)
 }
 
-/// Normalizes captured selection text and enforces `MAX_WATCH_CHARS`.
-pub(crate) fn normalize_bounded_selection(raw: &str) -> Option<String> {
+/// Classifies raw text retrieved from UI Automation into a [`UiaOutcome`].
+///
+/// Returns `None` when the text normalizes to empty so callers can decide
+/// whether to continue inspecting ancestors. Returns `Some(UiaOutcome::Oversized)`
+/// when normalized length exceeds `MAX_WATCH_CHARS` so callers abort instead of
+/// falling back to `SendInput(Ctrl+C)`.
+pub(crate) fn classify_uia_selection(raw: &str) -> Option<UiaOutcome> {
     let normalized = normalize_text(raw);
-    if normalized.is_empty() || normalized.chars().count() > MAX_WATCH_CHARS {
-        return None;
+    if normalized.is_empty() {
+        None
+    } else if normalized.chars().count() > MAX_WATCH_CHARS {
+        Some(UiaOutcome::Oversized)
+    } else {
+        Some(UiaOutcome::Text(normalized))
     }
-    Some(normalized)
 }
 
 /// Rewrites a Windows `--from-selection` launch request after pre-focus capture
@@ -297,6 +305,12 @@ pub(crate) enum UiaOutcome {
     /// The focused control declared `CurrentIsPassword == true`; abort without
     /// falling back to `SendInput(Ctrl+C)`.
     PasswordField,
+    /// UIA found selected text exceeding `MAX_WATCH_CHARS`; abort without
+    /// falling back to `SendInput(Ctrl+C)`.
+    Oversized,
+    /// A prior UIA call is still in flight or wedged; abort without queuing
+    /// or falling back to `SendInput(Ctrl+C)`.
+    Busy,
     /// UIA returned no text, timed out, or the control does not expose `TextPattern`.
     Unavailable,
 }
@@ -310,7 +324,8 @@ pub(crate) trait SelectionBackend {
 }
 
 /// Orchestrates ADR-0003's UIA-first selection capture with atomic `SendInput(Ctrl+C)`
-/// fallback and structural-only guards (self-window skip + UIA password-field short-circuit).
+/// fallback and structural-only guards (self-window skip + UIA password-field,
+/// oversized-selection, and wedged-worker short-circuits).
 pub(crate) fn capture_selection_with_backend(
     backend: &mut impl SelectionBackend,
 ) -> Option<String> {
@@ -319,12 +334,8 @@ pub(crate) fn capture_selection_with_backend(
     }
 
     match backend.read_uia_selection() {
-        UiaOutcome::Text(raw) => {
-            if let Some(normalized) = normalize_bounded_selection(&raw) {
-                return Some(normalized);
-            }
-        }
-        UiaOutcome::PasswordField => return None,
+        UiaOutcome::Text(raw) => return normalize_bounded_selection(&raw),
+        UiaOutcome::PasswordField | UiaOutcome::Oversized | UiaOutcome::Busy => return None,
         UiaOutcome::Unavailable => {}
     }
 
@@ -647,6 +658,45 @@ mod tests {
         assert_eq!(capture_selection_with_backend(&mut self_backend), None);
         assert_eq!(self_backend.uia_calls, 0);
         assert_eq!(self_backend.fallback_calls, 0);
+
+        // 5. Oversized, Busy, and empty-normalized Text abort without Ctrl+C fallback.
+        for outcome in [
+            UiaOutcome::Oversized,
+            UiaOutcome::Busy,
+            UiaOutcome::Text("   \r\n\t ".into()),
+        ] {
+            let mut backend = FakeSelectionBackend {
+                self_foreground: false,
+                uia: outcome,
+                fallback: Some("should not run".into()),
+                uia_calls: 0,
+                fallback_calls: 0,
+            };
+            assert_eq!(capture_selection_with_backend(&mut backend), None);
+            assert_eq!(backend.uia_calls, 1);
+            assert_eq!(backend.fallback_calls, 0);
+        }
+    }
+
+    #[test]
+    fn classify_uia_selection_distinguishes_empty_valid_and_oversized() {
+        assert_eq!(classify_uia_selection(""), None);
+        assert_eq!(classify_uia_selection("   \n\t "), None);
+        assert_eq!(
+            classify_uia_selection("  gloss  entry "),
+            Some(UiaOutcome::Text("gloss entry".into()))
+        );
+
+        let exact = "a".repeat(MAX_WATCH_CHARS);
+        assert_eq!(
+            classify_uia_selection(&exact),
+            Some(UiaOutcome::Text(exact))
+        );
+        let too_long = "a".repeat(MAX_WATCH_CHARS + 1);
+        assert_eq!(
+            classify_uia_selection(&too_long),
+            Some(UiaOutcome::Oversized)
+        );
     }
 
     #[test]
