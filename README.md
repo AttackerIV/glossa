@@ -19,7 +19,9 @@
 - Saves resized window dimensions, font size, and `Copy` or `Select` watch mode automatically in `$XDG_STATE_HOME/glossa/state.toml` (Linux) or `%LOCALAPPDATA%\glossa\state.toml` (Windows).
 - Honors system HTTP/SOCKS proxies automatically over built-in `rustls` (`webpki-roots`).
 
-## Install with Nix
+## Install on Linux
+
+### With Nix
 
 Add the flake input to your configuration.
 
@@ -50,11 +52,18 @@ You can also run the package directly without installing it.
 nix run github:AttackerIV/glossa
 ```
 
-## Install on Windows (Experimental)
+### Other Linux distributions (Wayland)
 
-Windows (`x86_64`) support is built and smoke-tested in CI, but has not yet been fully verified on a physical Windows desktop. Feedback and bug reports are welcome.
+Download `glossa-<version>-<arch>-linux.tar.gz` from [GitHub Releases](https://github.com/AttackerIV/glossa/releases) (`glibc >= 2.35`), extract `glossa` into your `PATH` (for example `~/.local/bin`), and install `wl-clipboard` from your distribution package manager.
+
+- Live `Copy` and `Select` watching requires a Wayland compositor implementing `wlr-data-control` or `ext-data-control-v1` (such as Niri, Sway, Hyprland, COSMIC, or KDE Plasma 6 with `wl-clipboard >= 2.3.0`).
+- On GNOME Wayland, Mutter blocks unfocused background clipboard watching; use manual input or bind `--from-selection` / `--from-clipboard` in your system shortcuts.
+
+## Install on Windows
 
 Download `glossa-<version>-x86_64-windows.zip` from [GitHub Releases](https://github.com/AttackerIV/glossa/releases), extract `glossa.exe`, and run it directly. No installer or background daemon is required.
+
+`glossa.exe` is currently unsigned, so Windows Defender SmartScreen may prompt on first launch (*More info* → *Run anyway*). Release binaries are built directly by public GitHub Actions workflows, or you can build from source with `cargo build --release`.
 
 ## Use glossa
 

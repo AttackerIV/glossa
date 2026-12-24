@@ -19,7 +19,9 @@
 - 窗口尺寸、字号及 `Copy` / `Select` 监听模式自动保存在 `$XDG_STATE_HOME/glossa/state.toml`（Linux）或 `%LOCALAPPDATA%\glossa\state.toml`（Windows）。
 - 自动遵循系统代理设置，并使用内置 `rustls`（`webpki-roots`）直连加密通信。
 
-## 通过 Nix 安装
+## Linux 安装
+
+### 通过 Nix 安装
 
 在你的 Flake 配置中加入输入：
 
@@ -50,11 +52,18 @@
 nix run github:AttackerIV/glossa
 ```
 
-## Windows 安装与使用（实验性）
+### 其他 Linux 发行版（Wayland）
 
-Windows（`x86_64`）支持已通过 CI 编译与 Win32 冒烟测试，但尚未完成 Windows 真机桌面全面实测，欢迎体验与反馈问题。
+从 [GitHub Releases](https://github.com/AttackerIV/glossa/releases) 下载对应架构的 `glossa-<version>-<arch>-linux.tar.gz`（要求 `glibc >= 2.35`），将 `glossa` 解压到 `PATH`（例如 `~/.local/bin`），并通过发行版包管理器安装 `wl-clipboard`。
+
+- 实时 `Copy` 与 `Select` 监听需要支持 `wlr-data-control` 或 `ext-data-control-v1` 的 Wayland 合成器（如 Niri、Sway、Hyprland、COSMIC，或搭配 `wl-clipboard >= 2.3.0` 的 KDE Plasma 6）。
+- 在 GNOME Wayland 下，Mutter 禁止未聚焦窗口后台监听剪贴板；可直接使用手动输入，或通过系统快捷键触发 `--from-selection` / `--from-clipboard`。
+
+## Windows 安装与使用
 
 从 [GitHub Releases](https://github.com/AttackerIV/glossa/releases) 下载便携包 `glossa-<version>-x86_64-windows.zip`，解压出 `glossa.exe` 即可直接运行，无需安装器，也不驻留后台托盘。
+
+`glossa.exe` 当前未做商业代码签名，首次双击可能触发 Windows Defender SmartScreen 拦截（点击“更多信息 → 仍要运行”即可）。发布产物由仓库公开 GitHub Actions 直接构建，也可以自行通过 `cargo build --release` 从源码编译。
 
 ## 使用方式
 
