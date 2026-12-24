@@ -25,11 +25,11 @@ A built-in, zero-key remote translator (`Index` or `Edge`) used for **Text Trans
 _Avoid_: provider, service, profile, adapter
 
 **Fallback Chain**:
-The fixed priority order (`Index` first, then `Edge`) that routes **Text Translation** and places a failing **Translation Engine** into a 60-second in-memory cooldown.
+The fixed priority order (`Index` first, then `Edge`) that routes **Text Translation** and places a failing **Translation Engine** into a 5-minute in-memory cooldown.
 _Avoid_: load balancer, pool, circuit breaker
 
 **Clipboard Watch**:
-Live monitoring of desktop clipboard updates that runs only while the floating window is open and ignores pre-existing clipboard contents on a plain launch.
+Live monitoring of desktop clipboard (`Copy` mode) or highlighted selection (`Select` mode, 250ms trailing debounce) updates that runs only while the window is open and ignores pre-existing contents on launch or mode switch.
 _Avoid_: background daemon, polling loop
 
 **One-Shot Trigger**:
@@ -37,5 +37,5 @@ A direct CLI invocation (`--from-primary`, `--from-clipboard`, or `--text`) that
 _Avoid_: CLI mode, quick translate
 
 **App State**:
-Automatically persisted visual preferences (window width, window height, and result font size) stored in `$XDG_STATE_HOME/glossa/state.toml` rather than a user-edited configuration file.
+Automatically persisted visual and capture preferences (window width, window height, result font size, and `Copy` or `Select` watch mode) stored in `$XDG_STATE_HOME/glossa/state.toml` rather than a user-edited configuration file.
 _Avoid_: config, settings, preferences file

@@ -2,14 +2,19 @@
 
 `glossa` (Greek *γλῶσσα*, a marginal gloss) is a minimal English-Chinese translator built for reading. Copy a word for a dictionary card, copy a sentence for a translation, or type directly, then dismiss it with `Esc`. No settings dialog, no API keys, and no background daemon.
 
+<p align="center">
+  <img src="docs/screenshots/word-card.png" alt="glossa word card for being" width="380" />
+  <img src="docs/screenshots/prose.png" alt="glossa prose translation" width="380" />
+</p>
+
 ## What glossa does
 
-- Translates sentences and paragraphs with Bilibili `Index-Translate-35B-A3B` first and falls back to Microsoft Edge under a 60-second in-memory cooldown.
+- Translates sentences and paragraphs with Bilibili `Index-Translate-9B` first under a length-scaled timeout (2.5 to 12 seconds), then falls back to Microsoft Edge under a 5-minute in-memory cooldown.
 - Looks up single English words concurrently against Youdao Dict JSON and Free Dictionary API within a 2-second budget, caches up to 128 successful word cards by exact case, and falls back to prose translation on a miss or timeout.
 - Renders on the CPU with `cpui`, so it requires no GPU context, no GTK4 runtime, and no OpenSSL.
 - Follows Linux GTK4 or GTK3 desktop colors and UI font when present, and falls back to default `cpui` styling on other environments.
-- Watches Wayland clipboard updates while the window is open, ignores pre-existing clipboard contents on a plain launch, skips `CLIPBOARD_STATE=sensitive` and non-text MIME types, and suppresses self-copy loops.
-- Saves resized window dimensions and font size changes automatically in `$XDG_STATE_HOME/glossa/state.toml`.
+- Watches Wayland clipboard (`Copy` mode) or highlighted selection (`Select` mode, with 250ms drag-select debounce and focus silence) while the window is open, ignores pre-existing contents on launch or mode switch, skips `CLIPBOARD_STATE=sensitive` and non-text MIME types, and suppresses self-copy loops.
+- Saves resized window dimensions, font size, and `Copy` or `Select` watch mode automatically in `$XDG_STATE_HOME/glossa/state.toml`.
 
 ## Install with Nix
 
@@ -71,7 +76,8 @@ Set `GLOSSA_NO_WATCH=1` to disable live clipboard watching while the window is o
 - Press `Enter` in the bottom input slot to translate typed text.
 - Press `Ctrl+=`, `Ctrl+-`, or `Ctrl+0` to increase, decrease, or reset the text size.
 - Drag-select text in any translation or word card, then press `Ctrl+C` or right-click to copy.
-- Click the bottom-right copy button to copy the full plain-text result.
+- Click the text-selection icon next to the copy button (on Linux Wayland) to toggle between `Copy` mode and live `Select` (highlight-to-translate) mode.
+- Click the bottom-right copy button to copy the full plain-text translation or structured word card.
 - Press `Esc` to close the window. While an input method is composing preedit text, `Esc` cancels composition instead of closing the window.
 
 ## Configure Niri
@@ -108,12 +114,22 @@ Run the opt-in live network smoke test against Youdao, Free Dictionary API, `Ind
 cargo test -- --ignored
 ```
 
+## Upstream services
+
+`glossa` is built for low-volume personal reading on a single desktop. It sends only the text you translate directly to these upstream services, with no proxies, no scraping, and no bundled credentials. Live clipboard watching skips `CLIPBOARD_STATE=sensitive` entries locally, and no logs are written under `/tmp`.
+
+- [Bilibili Index-Translate](https://index-translate.bilibili.com/) for primary prose translation.
+- [Microsoft Translator](https://www.microsoft.com/en-us/translator/) (Edge endpoint) for fallback prose translation.
+- [Youdao Dictionary](https://dict.youdao.com/) for English-to-Chinese word definitions and pronunciation.
+- [Free Dictionary API](https://github.com/meetDeveloper/freeDictionaryAPI) for English-to-English word definitions.
+
+`glossa` is not affiliated with these providers, and web endpoints carry no official SLA guarantee. If a service owner requests removal of an endpoint integration, open an issue and it will be removed.
+
 ## Acknowledgments
 
-- [cpui](https://github.com/DEEIX-AI/cpui). CPU-rendered Rust UI library powering the floating window shell.
+- [cpui](https://github.com/DEEIX-AI/cpui). CPU-rendered Rust UI library powering the window shell.
 - [wl-clipboard](https://github.com/bugaevc/wl-clipboard). Wayland clipboard read, write, and watch integration on Linux.
 - [FluentRead](https://github.com/Bistutu/FluentRead). Inspiration for direct-access, zero-key translation routing and decoupled dictionary lookup.
-- [Free Dictionary API](https://github.com/meetDeveloper/freeDictionaryAPI). Open-source English dictionary data source.
 
 ## License
 
