@@ -9,8 +9,27 @@ permissions:
   contents: write
 
 jobs:
+  verify-tag:
+    name: Verify tag matches Cargo.toml
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${TAG#v}"
+          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ "${TAG_VERSION}" != "${CARGO_VERSION}" ]]; then
+            echo "Tag ${TAG} does not match Cargo.toml version ${CARGO_VERSION}" >&2
+            exit 1
+          fi
+          echo "Verified tag ${TAG} matches Cargo.toml (${CARGO_VERSION})."
+
   build:
     name: Build (${{ matrix.nix_system }})
+    needs: verify-tag
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +64,7 @@ jobs:
 
   build-windows:
     name: Build (x86_64-windows)
+    needs: verify-tag
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

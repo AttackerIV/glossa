@@ -10,6 +10,7 @@
 }:
 
 let
+  cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
   runtimeLibs = [
     wayland
     libxkbcommon
@@ -28,7 +29,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "glossa";
-  version = "0.1.1";
+  version = cargoToml.package.version;
 
   inherit src;
 
