@@ -1,6 +1,7 @@
 //! Linux platform adapters: XDG paths, Wayland `wl-paste` clipboard watch, and
 //! progressive GTK4/GTK3 theme/font discovery.
 
+use crate::cli::LaunchRequest;
 use crate::clipboard::{
     normalize_text, run_trailing_debounce, DebounceInput, EchoGuard, SelectionSource, StartupSeed,
     WatchEvent, WatchMode, MAX_WATCH_CHARS, SELECT_DEBOUNCE,
@@ -168,6 +169,13 @@ fn parse_selection_bytes(bytes: &[u8]) -> Option<String> {
         return None;
     }
     Some(normalized)
+}
+
+pub(super) fn prepare_launch_request(
+    request: LaunchRequest,
+    raw_args: Vec<String>,
+) -> (LaunchRequest, Vec<String>) {
+    (request, raw_args)
 }
 
 pub(super) fn attach_parent_console() {}

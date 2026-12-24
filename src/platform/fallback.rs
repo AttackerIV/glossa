@@ -1,6 +1,7 @@
 //! Fallback platform implementation for non-Linux targets until dedicated
 //! `macos.rs` / `windows.rs` adapters are added.
 
+use crate::cli::LaunchRequest;
 use crate::clipboard::{EchoGuard, SelectionSource, WatchEvent, WatchMode};
 use crate::theme::SystemTheme;
 use std::io;
@@ -73,6 +74,13 @@ pub(super) fn start_watch(
     _wake: impl Fn() + Send + 'static,
 ) -> Option<WatchHandle> {
     None
+}
+
+pub(super) fn prepare_launch_request(
+    request: LaunchRequest,
+    raw_args: Vec<String>,
+) -> (LaunchRequest, Vec<String>) {
+    (request, raw_args)
 }
 
 pub(super) fn attach_parent_console() {}

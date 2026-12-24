@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 
+use crate::cli::LaunchRequest;
 use crate::clipboard::{normalize_text, MAX_WATCH_CHARS};
 use crate::theme::{Rgb, SystemTheme};
 use std::ffi::OsStr;
@@ -112,11 +113,228 @@ pub(crate) fn decode_utf16_clipboard_units(
     }
 
     let decoded = String::from_utf16_lossy(slice);
-    let normalized = normalize_text(&decoded);
+    normalize_bounded_selection(&decoded)
+}
+
+/// Normalizes captured selection text and enforces `MAX_WATCH_CHARS`.
+pub(crate) fn normalize_bounded_selection(raw: &str) -> Option<String> {
+    let normalized = normalize_text(raw);
     if normalized.is_empty() || normalized.chars().count() > MAX_WATCH_CHARS {
         return None;
     }
     Some(normalized)
+}
+
+/// Rewrites a Windows `--from-selection` launch request after pre-focus capture
+/// so both cold starts and warm single-instance activations carry the captured
+/// text without re-reading after `glossa` steals foreground focus.
+pub(crate) fn rewrite_windows_launch_request(
+    request: LaunchRequest,
+    raw_args: Vec<String>,
+    capture_selection: impl FnOnce() -> Option<String>,
+) -> (LaunchRequest, Vec<String>) {
+    match request {
+        LaunchRequest::FromSelection => match capture_selection() {
+            Some(captured) => (
+                LaunchRequest::Text(captured.clone()),
+                vec!["--text".to_owned(), captured],
+            ),
+            None => (LaunchRequest::Open, Vec::new()),
+        },
+        other => (other, raw_args),
+    }
+}
+
+/// System mouse drag and double-click thresholds (`SM_CXDRAG`, `SM_CYDRAG`,
+/// `SM_CXDOUBLECLK`, `SM_CYDOUBLECLK`, `GetDoubleClickTime`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MouseThresholds {
+    pub drag_x: i32,
+    pub drag_y: i32,
+    pub dblclick_x: i32,
+    pub dblclick_y: i32,
+    pub dblclick_ms: u32,
+}
+
+impl Default for MouseThresholds {
+    fn default() -> Self {
+        Self {
+            drag_x: 4,
+            drag_y: 4,
+            dblclick_x: 4,
+            dblclick_y: 4,
+            dblclick_ms: 500,
+        }
+    }
+}
+
+/// Lightweight event fed from `WH_MOUSE_LL` into [`MouseGestureTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseEvent {
+    LeftDown {
+        x: i32,
+        y: i32,
+        time_ms: u32,
+        is_ibeam: bool,
+    },
+    Move {
+        x: i32,
+        y: i32,
+        is_ibeam: bool,
+    },
+    LeftUp {
+        x: i32,
+        y: i32,
+        time_ms: u32,
+        is_ibeam: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActivePress {
+    down_x: i32,
+    down_y: i32,
+    saw_ibeam: bool,
+    dragged: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LastClick {
+    x: i32,
+    y: i32,
+    time_ms: u32,
+}
+
+/// Lock-free state machine that detects text-cursor (`IDC_IBEAM`) drag-select
+/// and double-click gestures while ignoring ordinary clicks and non-text drags.
+#[derive(Debug, Clone)]
+pub(crate) struct MouseGestureTracker {
+    thresholds: MouseThresholds,
+    press: Option<ActivePress>,
+    last_click: Option<LastClick>,
+}
+
+impl MouseGestureTracker {
+    pub(crate) fn new(thresholds: MouseThresholds) -> Self {
+        Self {
+            thresholds: MouseThresholds {
+                drag_x: thresholds.drag_x.max(1),
+                drag_y: thresholds.drag_y.max(1),
+                dblclick_x: thresholds.dblclick_x.max(1),
+                dblclick_y: thresholds.dblclick_y.max(1),
+                dblclick_ms: thresholds.dblclick_ms.max(1),
+            },
+            press: None,
+            last_click: None,
+        }
+    }
+
+    /// Processes one mouse event and returns `true` when a text selection
+    /// gesture (drag or double-click with `IDC_IBEAM` observed) has completed.
+    pub(crate) fn on_event(&mut self, event: MouseEvent) -> bool {
+        match event {
+            MouseEvent::LeftDown { x, y, is_ibeam, .. } => {
+                self.press = Some(ActivePress {
+                    down_x: x,
+                    down_y: y,
+                    saw_ibeam: is_ibeam,
+                    dragged: false,
+                });
+                false
+            }
+            MouseEvent::Move { x, y, is_ibeam } => {
+                if let Some(press) = &mut self.press {
+                    press.saw_ibeam |= is_ibeam;
+                    if (x - press.down_x).abs() >= self.thresholds.drag_x
+                        || (y - press.down_y).abs() >= self.thresholds.drag_y
+                    {
+                        press.dragged = true;
+                    }
+                }
+                false
+            }
+            MouseEvent::LeftUp {
+                x,
+                y,
+                time_ms,
+                is_ibeam,
+            } => {
+                let Some(mut press) = self.press.take() else {
+                    return false;
+                };
+                press.saw_ibeam |= is_ibeam;
+
+                let is_drag = press.dragged
+                    || (x - press.down_x).abs() >= self.thresholds.drag_x
+                    || (y - press.down_y).abs() >= self.thresholds.drag_y;
+                if is_drag {
+                    self.last_click = None;
+                    return press.saw_ibeam;
+                }
+
+                let is_double_click = self.last_click.is_some_and(|prev| {
+                    time_ms.wrapping_sub(prev.time_ms) <= self.thresholds.dblclick_ms
+                        && (x - prev.x).abs() <= self.thresholds.dblclick_x
+                        && (y - prev.y).abs() <= self.thresholds.dblclick_y
+                });
+                if is_double_click {
+                    self.last_click = None;
+                    return press.saw_ibeam;
+                }
+
+                self.last_click = Some(LastClick { x, y, time_ms });
+                false
+            }
+        }
+    }
+}
+
+/// Outcome of attempting Windows UI Automation text-selection retrieval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UiaOutcome {
+    /// UIA returned selected text directly without touching the clipboard.
+    Text(String),
+    /// The focused control declared `CurrentIsPassword == true`; abort without
+    /// falling back to `SendInput(Ctrl+C)`.
+    PasswordField,
+    /// UIA returned no text, timed out, or the control does not expose `TextPattern`.
+    Unavailable,
+}
+
+/// High-level OS boundary for Windows selection capture so UIA-first orchestration
+/// and structural guards are unit-tested without COM or synthetic input hardware.
+pub(crate) trait SelectionBackend {
+    fn is_foreground_self(&self) -> bool;
+    fn read_uia_selection(&mut self) -> UiaOutcome;
+    fn read_via_ctrl_c_fallback(&mut self) -> Option<String>;
+}
+
+/// Orchestrates ADR-0003's UIA-first selection capture with atomic `SendInput(Ctrl+C)`
+/// fallback and structural-only guards (self-window skip + UIA password-field short-circuit).
+pub(crate) fn capture_selection_with_backend(
+    backend: &mut impl SelectionBackend,
+) -> Option<String> {
+    if backend.is_foreground_self() {
+        return None;
+    }
+
+    match backend.read_uia_selection() {
+        UiaOutcome::Text(raw) => {
+            if let Some(normalized) = normalize_bounded_selection(&raw) {
+                return Some(normalized);
+            }
+        }
+        UiaOutcome::PasswordField => return None,
+        UiaOutcome::Unavailable => {}
+    }
+
+    if backend.is_foreground_self() {
+        return None;
+    }
+
+    backend
+        .read_via_ctrl_c_fallback()
+        .and_then(|raw| normalize_bounded_selection(&raw))
 }
 
 #[cfg(test)]
@@ -246,5 +464,215 @@ mod tests {
             decode_utf16_clipboard_units(&too_long, false, MAX_CLIPBOARD_BYTES),
             None
         );
+    }
+
+    #[test]
+    fn mouse_gesture_tracker_triggers_only_on_ibeam_drag_or_double_click() {
+        let mut tracker = MouseGestureTracker::new(MouseThresholds {
+            drag_x: 4,
+            drag_y: 4,
+            dblclick_x: 4,
+            dblclick_y: 4,
+            dblclick_ms: 400,
+        });
+
+        // Non-I-beam drag (e.g., scrollbar or window move) is ignored.
+        assert!(!tracker.on_event(MouseEvent::LeftDown {
+            x: 10,
+            y: 10,
+            time_ms: 100,
+            is_ibeam: false,
+        }));
+        assert!(!tracker.on_event(MouseEvent::Move {
+            x: 80,
+            y: 10,
+            is_ibeam: false,
+        }));
+        assert!(!tracker.on_event(MouseEvent::LeftUp {
+            x: 80,
+            y: 10,
+            time_ms: 200,
+            is_ibeam: false,
+        }));
+
+        // I-beam drag past threshold triggers on LeftUp.
+        assert!(!tracker.on_event(MouseEvent::LeftDown {
+            x: 10,
+            y: 10,
+            time_ms: 500,
+            is_ibeam: true,
+        }));
+        assert!(!tracker.on_event(MouseEvent::Move {
+            x: 50,
+            y: 12,
+            is_ibeam: true,
+        }));
+        assert!(tracker.on_event(MouseEvent::LeftUp {
+            x: 50,
+            y: 12,
+            time_ms: 620,
+            is_ibeam: false,
+        }));
+
+        // Single click without drag does NOT trigger; second click within
+        // double-click window & bounds triggers.
+        assert!(!tracker.on_event(MouseEvent::LeftDown {
+            x: 100,
+            y: 100,
+            time_ms: 1000,
+            is_ibeam: true,
+        }));
+        assert!(!tracker.on_event(MouseEvent::LeftUp {
+            x: 101,
+            y: 100,
+            time_ms: 1030,
+            is_ibeam: true,
+        }));
+        assert!(!tracker.on_event(MouseEvent::LeftDown {
+            x: 102,
+            y: 101,
+            time_ms: 1200,
+            is_ibeam: true,
+        }));
+        assert!(tracker.on_event(MouseEvent::LeftUp {
+            x: 102,
+            y: 101,
+            time_ms: 1230,
+            is_ibeam: true,
+        }));
+
+        // Clicks separated by more than dblclick_ms do not trigger.
+        assert!(!tracker.on_event(MouseEvent::LeftDown {
+            x: 200,
+            y: 200,
+            time_ms: 2000,
+            is_ibeam: true,
+        }));
+        assert!(!tracker.on_event(MouseEvent::LeftUp {
+            x: 200,
+            y: 200,
+            time_ms: 2020,
+            is_ibeam: true,
+        }));
+        assert!(!tracker.on_event(MouseEvent::LeftDown {
+            x: 200,
+            y: 200,
+            time_ms: 2600,
+            is_ibeam: true,
+        }));
+        assert!(!tracker.on_event(MouseEvent::LeftUp {
+            x: 200,
+            y: 200,
+            time_ms: 2620,
+            is_ibeam: true,
+        }));
+    }
+
+    struct FakeSelectionBackend {
+        self_foreground: bool,
+        uia: UiaOutcome,
+        fallback: Option<String>,
+        uia_calls: usize,
+        fallback_calls: usize,
+    }
+
+    impl SelectionBackend for FakeSelectionBackend {
+        fn is_foreground_self(&self) -> bool {
+            self.self_foreground
+        }
+
+        fn read_uia_selection(&mut self) -> UiaOutcome {
+            self.uia_calls += 1;
+            self.uia.clone()
+        }
+
+        fn read_via_ctrl_c_fallback(&mut self) -> Option<String> {
+            self.fallback_calls += 1;
+            self.fallback.clone()
+        }
+    }
+
+    #[test]
+    fn selection_orchestrator_prefers_uia_and_enforces_structural_guards() {
+        // 1. UIA hit returns text and never triggers SendInput(Ctrl+C).
+        let mut backend = FakeSelectionBackend {
+            self_foreground: false,
+            uia: UiaOutcome::Text("  conserve  ".into()),
+            fallback: Some("should not run".into()),
+            uia_calls: 0,
+            fallback_calls: 0,
+        };
+        assert_eq!(
+            capture_selection_with_backend(&mut backend),
+            Some("conserve".into())
+        );
+        assert_eq!(backend.uia_calls, 1);
+        assert_eq!(backend.fallback_calls, 0);
+
+        // 2. Password field aborts immediately without falling back to Ctrl+C.
+        let mut pw_backend = FakeSelectionBackend {
+            self_foreground: false,
+            uia: UiaOutcome::PasswordField,
+            fallback: Some("leaked".into()),
+            uia_calls: 0,
+            fallback_calls: 0,
+        };
+        assert_eq!(capture_selection_with_backend(&mut pw_backend), None);
+        assert_eq!(pw_backend.uia_calls, 1);
+        assert_eq!(pw_backend.fallback_calls, 0);
+
+        // 3. UIA unavailable falls back to SendInput(Ctrl+C).
+        let mut fb_backend = FakeSelectionBackend {
+            self_foreground: false,
+            uia: UiaOutcome::Unavailable,
+            fallback: Some("  marginal   gloss ".into()),
+            uia_calls: 0,
+            fallback_calls: 0,
+        };
+        assert_eq!(
+            capture_selection_with_backend(&mut fb_backend),
+            Some("marginal gloss".into())
+        );
+        assert_eq!(fb_backend.uia_calls, 1);
+        assert_eq!(fb_backend.fallback_calls, 1);
+
+        // 4. Self-window foreground skips both UIA and Ctrl+C.
+        let mut self_backend = FakeSelectionBackend {
+            self_foreground: true,
+            uia: UiaOutcome::Text("self".into()),
+            fallback: Some("self".into()),
+            uia_calls: 0,
+            fallback_calls: 0,
+        };
+        assert_eq!(capture_selection_with_backend(&mut self_backend), None);
+        assert_eq!(self_backend.uia_calls, 0);
+        assert_eq!(self_backend.fallback_calls, 0);
+    }
+
+    #[test]
+    fn windows_launch_request_rewrites_from_selection_before_single_instance_handoff() {
+        let (req, args) = rewrite_windows_launch_request(
+            LaunchRequest::FromSelection,
+            vec!["--from-selection".into()],
+            || Some("marginalia".into()),
+        );
+        assert_eq!(req, LaunchRequest::Text("marginalia".into()));
+        assert_eq!(args, vec!["--text", "marginalia"]);
+
+        let (empty_req, empty_args) = rewrite_windows_launch_request(
+            LaunchRequest::FromSelection,
+            vec!["--from-selection".into()],
+            || None,
+        );
+        assert_eq!(empty_req, LaunchRequest::Open);
+        assert!(empty_args.is_empty());
+
+        let (clip_req, clip_args) = rewrite_windows_launch_request(
+            LaunchRequest::FromClipboard,
+            vec!["--from-clipboard".into()],
+            || panic!("should not capture selection for --from-clipboard"),
+        );
+        assert_eq!(clip_req, LaunchRequest::FromClipboard);
+        assert_eq!(clip_args, vec!["--from-clipboard"]);
     }
 }

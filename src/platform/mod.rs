@@ -21,6 +21,7 @@ use fallback as imp;
 
 mod windows_logic;
 
+use crate::cli::LaunchRequest;
 use crate::clipboard::{EchoGuard, SelectionSource, WatchEvent, WatchMode};
 use crate::theme::SystemTheme;
 use std::io;
@@ -102,6 +103,19 @@ pub fn start_watch(
         wake,
     )
     .map(|inner| WatchHandle { inner })
+}
+
+/// Prepares a parsed launch request before `SingleInstance` acquisition or
+/// window creation.
+///
+/// On Windows, `--from-selection` captures the foreground window's highlighted
+/// selection before `glossa` creates or focuses its own window, rewriting both
+/// the local request and forwarded single-instance arguments to `--text`.
+pub fn prepare_launch_request(
+    request: LaunchRequest,
+    raw_args: Vec<String>,
+) -> (LaunchRequest, Vec<String>) {
+    imp::prepare_launch_request(request, raw_args)
 }
 
 /// Attaches the process to its parent console on Windows GUI-subsystem builds

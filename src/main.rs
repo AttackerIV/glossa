@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     }
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let request = match parse_args(raw_args) {
+    let request = match parse_args(&raw_args) {
         Ok(CliAction::Help) => {
             platform::attach_parent_console();
             print!("{}", help_text());
@@ -46,7 +46,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let instance = match SingleInstance::acquire(ui::APP_ID) {
+    let (request, forward_args) = platform::prepare_launch_request(request, raw_args);
+
+    let instance = match SingleInstance::acquire_with(ui::APP_ID, forward_args) {
         Ok(Acquired::Held(instance)) => instance,
         Ok(Acquired::Forwarded) => return ExitCode::SUCCESS,
         Err(err) => {
