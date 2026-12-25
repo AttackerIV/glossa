@@ -1,13 +1,13 @@
 {
-  "version": "0.2.1",
+  "version": "0.2.2",
   "platforms": {
     "x86_64-linux": {
-      "url": "https://github.com/AttackerIV/glossa/releases/download/v0.2.1/glossa-0.2.1-x86_64-linux.tar.gz",
-      "hash": "sha256-+IZ6YrTIWUZ9Q6cCu2QpzNAoV3FFtSG0lTtB76hsxf8="
+      "url": "https://github.com/AttackerIV/glossa/releases/download/v0.2.2/glossa-0.2.2-x86_64-linux.tar.gz",
+      "hash": "sha256-VZOLAMXLZ1DOGTHVBjk2p533oi+HQJu9h/dD1aNc8uA="
     },
     "aarch64-linux": {
-      "url": "https://github.com/AttackerIV/glossa/releases/download/v0.2.1/glossa-0.2.1-aarch64-linux.tar.gz",
-      "hash": "sha256-Wk4X+sSEIbDF9GOJGhkaE0X6GmPMGoFzdD3d6Dl5LHI="
+      "url": "https://github.com/AttackerIV/glossa/releases/download/v0.2.2/glossa-0.2.2-aarch64-linux.tar.gz",
+      "hash": "sha256-bsKAVj7TSySNCJMToKy1l57rax/lHKtyWG9GFfh7+e0="
     }
   }
 }
