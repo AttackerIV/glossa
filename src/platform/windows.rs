@@ -3,14 +3,15 @@
 //! Owns `%LOCALAPPDATA%\glossa\state.toml` path resolution, DWM accent &
 //! light/dark registry discovery, parent-console attachment for GUI-subsystem
 //! CLI output, window-scoped `HWND_MESSAGE` `Copy` clipboard watching, and
-//! window-scoped `WH_MOUSE_LL` + UIA-first / `SendInput(Ctrl+C)` `Select`
+//! window-scoped `WH_MOUSE_LL` + UIA-first / `SendInput(Ctrl+Insert)` `Select`
 //! capture.
 
 use super::windows_logic::{
-    capture_selection_with_backend, classify_uia_selection, decode_utf16_clipboard_units,
-    resolve_local_app_data_state_path, rewrite_windows_launch_request, should_ignore_sequence,
-    system_theme_from_registry, ClipboardPrivacyFlags, MouseEvent, MouseGestureTracker,
-    MouseThresholds, SelectionBackend, UiaOutcome, MAX_CLIPBOARD_BYTES,
+    can_send_copy_fallback_to_foreground, capture_selection_with_backend, classify_uia_selection,
+    decode_utf16_clipboard_units, resolve_local_app_data_state_path,
+    rewrite_windows_launch_request, should_ignore_sequence, system_theme_from_registry,
+    ClipboardPrivacyFlags, MouseEvent, MouseGestureTracker, MouseThresholds, SelectionBackend,
+    UiaOutcome, MAX_CLIPBOARD_BYTES,
 };
 use crate::cli::LaunchRequest;
 use crate::clipboard::{
@@ -50,7 +51,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_C, VK_CONTROL,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_INSERT,
     VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -70,9 +71,9 @@ const OPEN_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(12);
 const UIA_TIMEOUT: Duration = Duration::from_millis(250);
 const UIA_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_UIA_ANCESTOR_DEPTH: usize = 12;
-const CTRL_C_POLL_TIMEOUT: Duration = Duration::from_millis(220);
-const CTRL_C_ZERO_SEQ_WAIT: Duration = Duration::from_millis(80);
-const CTRL_C_POLL_STEP: Duration = Duration::from_millis(10);
+const COPY_FALLBACK_POLL_TIMEOUT: Duration = Duration::from_millis(220);
+const COPY_FALLBACK_ZERO_SEQ_WAIT: Duration = Duration::from_millis(80);
+const COPY_FALLBACK_POLL_STEP: Duration = Duration::from_millis(10);
 /// Neutral unassigned virtual key injected before releasing Alt/Win modifiers
 /// to prevent Windows from activating menu bars or the Start menu.
 const VK_NEUTRAL_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
@@ -197,7 +198,7 @@ pub(super) fn read_selection(
         SelectionSource::Clipboard => read_clipboard_text(None),
         SelectionSource::Selection => {
             let uia = UiaClient::new();
-            capture_foreground_selection(None, uia.as_ref())
+            capture_foreground_selection(None, uia.as_ref(), None)
         }
     };
     Ok(text)
@@ -622,7 +623,7 @@ unsafe extern "system" fn clipboard_wnd_proc(
 }
 
 // ---------------------------------------------------------------------------
-// Selection capture (UIA-first + atomic SendInput(Ctrl+C) fallback)
+// Selection capture (UIA-first + atomic SendInput(Ctrl+Insert) fallback)
 // ---------------------------------------------------------------------------
 
 struct ComMtaGuard {
@@ -772,6 +773,7 @@ fn query_uia_focused_selection(uia: &IUIAutomation) -> UiaOutcome {
 
     let walker = unsafe { uia.ControlViewWalker() }.ok();
     let mut current = Some(focused);
+    let mut saw_text_pattern = false;
 
     for _ in 0..MAX_UIA_ANCESTOR_DEPTH {
         let Some(element) = current.take() else {
@@ -782,6 +784,7 @@ fn query_uia_focused_selection(uia: &IUIAutomation) -> UiaOutcome {
             unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
         {
             if let Ok(ranges) = unsafe { text_pattern.GetSelection() } {
+                saw_text_pattern = true;
                 if let Ok(len) = unsafe { ranges.Length() } {
                     let mut combined = String::new();
                     let limit = (MAX_WATCH_CHARS + 1) as i32;
@@ -827,7 +830,11 @@ fn query_uia_focused_selection(uia: &IUIAutomation) -> UiaOutcome {
             .and_then(|w| unsafe { w.GetParentElement(&element) }.ok());
     }
 
-    UiaOutcome::Unavailable
+    if saw_text_pattern {
+        UiaOutcome::Empty
+    } else {
+        UiaOutcome::Unavailable
+    }
 }
 
 fn is_foreground_window_self() -> bool {
@@ -865,7 +872,12 @@ fn release_key_flags(vk: VIRTUAL_KEY) -> KEYBD_EVENT_FLAGS {
     }
 }
 
-fn dispatch_atomic_ctrl_c() {
+/// Sends an atomic `Ctrl+Insert` copy chord (with `KEYEVENTF_EXTENDEDKEY` on
+/// `VK_INSERT` so it routes to the dedicated Insert key regardless of NumLock).
+///
+/// Using `Ctrl+Insert` instead of `Ctrl+C` copies selected text across standard
+/// Windows apps while never sending `SIGINT` to terminals.
+fn dispatch_atomic_ctrl_insert() {
     let mut inputs = Vec::with_capacity(18);
     let release_modifiers = [
         VK_LSHIFT,
@@ -892,8 +904,11 @@ fn dispatch_atomic_ctrl_c() {
     }
 
     inputs.push(key_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)));
-    inputs.push(key_input(VK_C, KEYBD_EVENT_FLAGS(0)));
-    inputs.push(key_input(VK_C, KEYEVENTF_KEYUP));
+    inputs.push(key_input(VK_INSERT, KEYEVENTF_EXTENDEDKEY));
+    inputs.push(key_input(
+        VK_INSERT,
+        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+    ));
     inputs.push(key_input(VK_CONTROL, KEYEVENTF_KEYUP));
 
     unsafe {
@@ -904,11 +919,17 @@ fn dispatch_atomic_ctrl_c() {
 struct WinSelectionBackend<'a> {
     stop: Option<&'a AtomicBool>,
     uia: Option<&'a UiaClient>,
+    expected_foreground: Option<isize>,
 }
 
 impl SelectionBackend for WinSelectionBackend<'_> {
     fn is_foreground_self(&self) -> bool {
         is_foreground_window_self()
+    }
+
+    fn can_fallback_copy(&self) -> bool {
+        let hwnd = unsafe { GetForegroundWindow() };
+        can_send_copy_fallback_to_foreground(hwnd.0 as isize, self.expected_foreground)
     }
 
     fn read_uia_selection(&mut self) -> UiaOutcome {
@@ -918,14 +939,14 @@ impl SelectionBackend for WinSelectionBackend<'_> {
         }
     }
 
-    fn read_via_ctrl_c_fallback(&mut self) -> Option<String> {
+    fn read_via_copy_fallback(&mut self) -> Option<String> {
         let before_seq = unsafe { GetClipboardSequenceNumber() };
-        dispatch_atomic_ctrl_c();
+        dispatch_atomic_ctrl_insert();
 
         let timeout = if before_seq == 0 {
-            CTRL_C_ZERO_SEQ_WAIT
+            COPY_FALLBACK_ZERO_SEQ_WAIT
         } else {
-            CTRL_C_POLL_TIMEOUT
+            COPY_FALLBACK_POLL_TIMEOUT
         };
         let deadline = Instant::now() + timeout;
         let mut observed_seq = before_seq;
@@ -933,7 +954,7 @@ impl SelectionBackend for WinSelectionBackend<'_> {
             if self.stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return None;
             }
-            thread::sleep(CTRL_C_POLL_STEP);
+            thread::sleep(COPY_FALLBACK_POLL_STEP);
             if before_seq != 0 {
                 let now_seq = unsafe { GetClipboardSequenceNumber() };
                 if now_seq != before_seq {
@@ -960,8 +981,13 @@ impl SelectionBackend for WinSelectionBackend<'_> {
 fn capture_foreground_selection(
     stop: Option<&AtomicBool>,
     uia: Option<&UiaClient>,
+    expected_foreground: Option<isize>,
 ) -> Option<String> {
-    let mut backend = WinSelectionBackend { stop, uia };
+    let mut backend = WinSelectionBackend {
+        stop,
+        uia,
+        expected_foreground,
+    };
     capture_selection_with_backend(&mut backend)
 }
 
@@ -1046,8 +1072,9 @@ unsafe extern "system" fn low_level_mouse_proc(
                         };
                         if ctx.tracker.on_event(ev) {
                             let generation = ctx.latest_generation.load(Ordering::Relaxed);
+                            let gesture_hwnd = GetForegroundWindow().0 as isize;
                             let _ = ctx.debounce_tx.send(DebounceInput::Text {
-                                text: String::new(),
+                                text: gesture_hwnd.to_string(),
                                 generation,
                             });
                         }
@@ -1088,7 +1115,7 @@ fn start_select_watch(
         .name("glossa-win-select-worker".into())
         .spawn(move || {
             let uia = UiaClient::new();
-            run_trailing_debounce(debounce_rx, SELECT_DEBOUNCE, |_placeholder, seen_gen| {
+            run_trailing_debounce(debounce_rx, SELECT_DEBOUNCE, |gesture_token, seen_gen| {
                 if stop_worker.load(Ordering::Acquire)
                     || latest_gen_worker.load(Ordering::Relaxed) != seen_gen
                 {
@@ -1097,8 +1124,12 @@ fn start_select_watch(
                 if window_focused.load(Ordering::Relaxed) {
                     return;
                 }
-                let Some(raw) = capture_foreground_selection(Some(&stop_worker), uia.as_ref())
-                else {
+                let expected_foreground = gesture_token.parse::<isize>().ok().filter(|&h| h != 0);
+                let Some(raw) = capture_foreground_selection(
+                    Some(&stop_worker),
+                    uia.as_ref(),
+                    expected_foreground,
+                ) else {
                     return;
                 };
                 if stop_worker.load(Ordering::Acquire)

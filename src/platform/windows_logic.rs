@@ -302,30 +302,55 @@ impl MouseGestureTracker {
 pub(crate) enum UiaOutcome {
     /// UIA returned selected text directly without touching the clipboard.
     Text(String),
+    /// A focused or ancestor control exposed `TextPattern::GetSelection` and
+    /// succeeded with an empty selection; abort without sending fallback input.
+    Empty,
     /// The focused control declared `CurrentIsPassword == true`; abort without
-    /// falling back to `SendInput(Ctrl+C)`.
+    /// falling back to synthetic copy input.
     PasswordField,
     /// UIA found selected text exceeding `MAX_WATCH_CHARS`; abort without
-    /// falling back to `SendInput(Ctrl+C)`.
+    /// falling back to synthetic copy input.
     Oversized,
     /// A prior UIA call is still in flight or wedged; abort without queuing
-    /// or falling back to `SendInput(Ctrl+C)`.
+    /// or falling back to synthetic copy input.
     Busy,
-    /// UIA returned no text, timed out, or the control does not expose `TextPattern`.
+    /// UIA timed out or no inspected control exposed a working `TextPattern`.
     Unavailable,
+}
+
+/// Evaluates whether the current foreground window may safely receive a
+/// synthetic `Ctrl+Insert` fallback without relying on any app/class denylist.
+///
+/// Rejects null handles and foreground window changes that occurred after a
+/// mouse gesture (e.g. a double-click that just opened a new window).
+pub(crate) fn can_send_copy_fallback_to_foreground(
+    foreground_hwnd: isize,
+    expected_foreground: Option<isize>,
+) -> bool {
+    if foreground_hwnd == 0 {
+        return false;
+    }
+    if let Some(expected) = expected_foreground {
+        if expected != 0 && foreground_hwnd != expected {
+            return false;
+        }
+    }
+    true
 }
 
 /// High-level OS boundary for Windows selection capture so UIA-first orchestration
 /// and structural guards are unit-tested without COM or synthetic input hardware.
 pub(crate) trait SelectionBackend {
     fn is_foreground_self(&self) -> bool;
+    fn can_fallback_copy(&self) -> bool;
     fn read_uia_selection(&mut self) -> UiaOutcome;
-    fn read_via_ctrl_c_fallback(&mut self) -> Option<String>;
+    fn read_via_copy_fallback(&mut self) -> Option<String>;
 }
 
-/// Orchestrates ADR-0003's UIA-first selection capture with atomic `SendInput(Ctrl+C)`
-/// fallback and structural-only guards (self-window skip + UIA password-field,
-/// oversized-selection, and wedged-worker short-circuits).
+/// Orchestrates ADR-0003's UIA-first selection capture with atomic
+/// `SendInput(Ctrl+Insert)` fallback and structural-only guards (self-window
+/// skip, UIA empty/password/oversized/busy short-circuits, and foreground
+/// stability check).
 pub(crate) fn capture_selection_with_backend(
     backend: &mut impl SelectionBackend,
 ) -> Option<String> {
@@ -335,16 +360,19 @@ pub(crate) fn capture_selection_with_backend(
 
     match backend.read_uia_selection() {
         UiaOutcome::Text(raw) => return normalize_bounded_selection(&raw),
-        UiaOutcome::PasswordField | UiaOutcome::Oversized | UiaOutcome::Busy => return None,
+        UiaOutcome::Empty
+        | UiaOutcome::PasswordField
+        | UiaOutcome::Oversized
+        | UiaOutcome::Busy => return None,
         UiaOutcome::Unavailable => {}
     }
 
-    if backend.is_foreground_self() {
+    if backend.is_foreground_self() || !backend.can_fallback_copy() {
         return None;
     }
 
     backend
-        .read_via_ctrl_c_fallback()
+        .read_via_copy_fallback()
         .and_then(|raw| normalize_bounded_selection(&raw))
 }
 
@@ -581,6 +609,7 @@ mod tests {
 
     struct FakeSelectionBackend {
         self_foreground: bool,
+        fallback_allowed: bool,
         uia: UiaOutcome,
         fallback: Option<String>,
         uia_calls: usize,
@@ -592,12 +621,16 @@ mod tests {
             self.self_foreground
         }
 
+        fn can_fallback_copy(&self) -> bool {
+            self.fallback_allowed
+        }
+
         fn read_uia_selection(&mut self) -> UiaOutcome {
             self.uia_calls += 1;
             self.uia.clone()
         }
 
-        fn read_via_ctrl_c_fallback(&mut self) -> Option<String> {
+        fn read_via_copy_fallback(&mut self) -> Option<String> {
             self.fallback_calls += 1;
             self.fallback.clone()
         }
@@ -605,9 +638,10 @@ mod tests {
 
     #[test]
     fn selection_orchestrator_prefers_uia_and_enforces_structural_guards() {
-        // 1. UIA hit returns text and never triggers SendInput(Ctrl+C).
+        // 1. UIA hit returns text and never triggers synthetic fallback.
         let mut backend = FakeSelectionBackend {
             self_foreground: false,
+            fallback_allowed: false,
             uia: UiaOutcome::Text("  conserve  ".into()),
             fallback: Some("should not run".into()),
             uia_calls: 0,
@@ -620,9 +654,10 @@ mod tests {
         assert_eq!(backend.uia_calls, 1);
         assert_eq!(backend.fallback_calls, 0);
 
-        // 2. Password field aborts immediately without falling back to Ctrl+C.
+        // 2. Password field aborts immediately without falling back.
         let mut pw_backend = FakeSelectionBackend {
             self_foreground: false,
+            fallback_allowed: true,
             uia: UiaOutcome::PasswordField,
             fallback: Some("leaked".into()),
             uia_calls: 0,
@@ -632,9 +667,10 @@ mod tests {
         assert_eq!(pw_backend.uia_calls, 1);
         assert_eq!(pw_backend.fallback_calls, 0);
 
-        // 3. UIA unavailable falls back to SendInput(Ctrl+C).
+        // 3. UIA unavailable falls back to synthetic Ctrl+Insert when foreground is stable.
         let mut fb_backend = FakeSelectionBackend {
             self_foreground: false,
+            fallback_allowed: true,
             uia: UiaOutcome::Unavailable,
             fallback: Some("  marginal   gloss ".into()),
             uia_calls: 0,
@@ -647,9 +683,23 @@ mod tests {
         assert_eq!(fb_backend.uia_calls, 1);
         assert_eq!(fb_backend.fallback_calls, 1);
 
-        // 4. Self-window foreground skips both UIA and Ctrl+C.
+        // 4. UIA unavailable with unstable/null foreground aborts instead of sending fallback.
+        let mut changed_backend = FakeSelectionBackend {
+            self_foreground: false,
+            fallback_allowed: false,
+            uia: UiaOutcome::Unavailable,
+            fallback: Some("should not run".into()),
+            uia_calls: 0,
+            fallback_calls: 0,
+        };
+        assert_eq!(capture_selection_with_backend(&mut changed_backend), None);
+        assert_eq!(changed_backend.uia_calls, 1);
+        assert_eq!(changed_backend.fallback_calls, 0);
+
+        // 5. Self-window foreground skips both UIA and fallback.
         let mut self_backend = FakeSelectionBackend {
             self_foreground: true,
+            fallback_allowed: true,
             uia: UiaOutcome::Text("self".into()),
             fallback: Some("self".into()),
             uia_calls: 0,
@@ -659,14 +709,16 @@ mod tests {
         assert_eq!(self_backend.uia_calls, 0);
         assert_eq!(self_backend.fallback_calls, 0);
 
-        // 5. Oversized, Busy, and empty-normalized Text abort without Ctrl+C fallback.
+        // 6. Empty UIA TextPattern selection, Oversized, Busy, and blank Text abort without fallback.
         for outcome in [
+            UiaOutcome::Empty,
             UiaOutcome::Oversized,
             UiaOutcome::Busy,
             UiaOutcome::Text("   \r\n\t ".into()),
         ] {
             let mut backend = FakeSelectionBackend {
                 self_foreground: false,
+                fallback_allowed: true,
                 uia: outcome,
                 fallback: Some("should not run".into()),
                 uia_calls: 0,
@@ -676,6 +728,18 @@ mod tests {
             assert_eq!(backend.uia_calls, 1);
             assert_eq!(backend.fallback_calls, 0);
         }
+    }
+
+    #[test]
+    fn copy_fallback_foreground_guard_checks_null_and_focus_stability() {
+        assert!(can_send_copy_fallback_to_foreground(42, Some(42)));
+        assert!(can_send_copy_fallback_to_foreground(42, None));
+        assert!(can_send_copy_fallback_to_foreground(42, Some(0)));
+
+        // Null handle or foreground change after gesture are blocked.
+        assert!(!can_send_copy_fallback_to_foreground(0, None));
+        assert!(!can_send_copy_fallback_to_foreground(0, Some(0)));
+        assert!(!can_send_copy_fallback_to_foreground(99, Some(42)));
     }
 
     #[test]

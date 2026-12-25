@@ -9,11 +9,11 @@ const ENDPOINT: &str = "https://index-translate.bilibili.com/v1/chat/completions
 const MODEL: &str = "Index-Translate-9B";
 
 /// Scales the per-request timeout by input length so short lookups fail over
-/// fast while longer non-streaming paragraphs have enough time to finish.
+/// fast while giving `Index-Translate-9B` enough headroom under load.
 pub(crate) fn request_timeout(char_count: usize) -> Duration {
     match char_count {
-        0..=120 => Duration::from_millis(2500),
-        121..=500 => Duration::from_millis(4500),
+        0..=120 => Duration::from_millis(4500),
+        121..=500 => Duration::from_secs(6),
         501..=1500 => Duration::from_secs(8),
         _ => Duration::from_secs(12),
     }
@@ -66,6 +66,24 @@ pub(crate) fn build_prompt(text: &str, direction: Direction) -> String {
     }
 }
 
+/// Strips any `<think>...</think>` (or unclosed `<think>...`) reasoning tags
+/// defensively in case upstream leaks thinking tokens despite `enable_thinking: false`.
+fn strip_think(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            return out.trim().to_owned();
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
+}
+
 /// Parses an OpenAI-compatible chat completion JSON response.
 pub(crate) fn parse_response(body: &str) -> Result<String, TranslateError> {
     let parsed: ChatResponse =
@@ -74,7 +92,7 @@ pub(crate) fn parse_response(body: &str) -> Result<String, TranslateError> {
         .choices
         .into_iter()
         .find_map(|choice| choice.message.content)
-        .map(|s| s.trim().to_owned())
+        .map(|s| strip_think(&s))
         .filter(|s| !s.is_empty())
         .ok_or(TranslateError::EmptyResponse("Index"))?;
     Ok(content)
@@ -135,11 +153,29 @@ mod tests {
 
     #[test]
     fn scales_timeout_by_input_length() {
-        assert_eq!(request_timeout(20), Duration::from_millis(2500));
-        assert_eq!(request_timeout(120), Duration::from_millis(2500));
-        assert_eq!(request_timeout(250), Duration::from_millis(4500));
+        assert_eq!(request_timeout(20), Duration::from_millis(4500));
+        assert_eq!(request_timeout(120), Duration::from_millis(4500));
+        assert_eq!(request_timeout(250), Duration::from_secs(6));
         assert_eq!(request_timeout(1000), Duration::from_secs(8));
         assert_eq!(request_timeout(2500), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn strips_leaked_think_blocks_and_rejects_think_only_responses() {
+        let with_think = r#"{"choices":[{"message":{"content":"<think>\nchecking idiom\n</think>\n能量严格守恒。"}}]}"#;
+        assert_eq!(parse_response(with_think).unwrap(), "能量严格守恒。");
+
+        let multi_think =
+            r#"{"choices":[{"message":{"content":"<think>a</think>你好<think>b</think>世界"}}]}"#;
+        assert_eq!(parse_response(multi_think).unwrap(), "你好世界");
+
+        let think_only =
+            r#"{"choices":[{"message":{"content":"<think>only thinking</think>   "}}]}"#;
+        assert!(parse_response(think_only).is_err());
+
+        let unclosed_think =
+            r#"{"choices":[{"message":{"content":"<think>truncated reasoning"}}]}"#;
+        assert!(parse_response(unclosed_think).is_err());
     }
 
     #[test]
