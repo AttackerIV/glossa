@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PATTERN='^(feat|fix|docs|chore|build|ci|refactor|test)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^[:space:]].*$'
+
+if [[ "${1:-}" == "--check-subject" ]]; then
+  SUBJECT="${2:-}"
+elif [[ -n "${1:-}" && -f "$1" ]]; then
+  SUBJECT="$(head -n 1 "$1" | tr -d '\r')"
+  if [[ "${SUBJECT}" == Merge\ * ]]; then
+    exit 0
+  fi
+else
+  echo "Usage: $0 <commit-msg-file> | --check-subject <subject>" >&2
+  exit 2
+fi
+
+if [[ ! "${SUBJECT}" =~ ${PATTERN} ]]; then
+  echo "Invalid commit subject: ${SUBJECT}" >&2
+  echo "Expected: <type>(<optional-scope>): <imperative English subject>" >&2
+  echo "Allowed types: feat, fix, docs, chore, build, ci, refactor, test" >&2
+  echo "Scope characters: [a-z0-9._/-] (single scope, no commas or spaces)" >&2
+  exit 1
+fi
