@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "glossa"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "cpui",
  "cpui-desktop",
