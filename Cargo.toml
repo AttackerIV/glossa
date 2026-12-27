@@ -38,9 +38,9 @@ windows = { version = "0.62", features = [
 winresource = "0.1"
 
 [patch.crates-io]
-# Temporary Wayland clipboard + selectable RichText context-menu patch on top of cpui v0.4.3.
-# Remove once DEEIX-AI/cpui lands both fixes upstream.
-cpui = { git = "https://github.com/AttackerIV/cpui", rev = "1885abccd61a6baed615ed624d66b199e1011328" }
+# Temporary Wayland clipboard, selectable RichText context-menu, and float_on_open
+# patches on top of cpui v0.4.3. Remove once DEEIX-AI/cpui lands them upstream.
+cpui = { git = "https://github.com/AttackerIV/cpui", rev = "1218b13001d0f8a7cbf6b67d33ea7afa04445e65" }
 
 [profile.release]
 opt-level = 2

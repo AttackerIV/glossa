@@ -195,6 +195,38 @@ pub(super) fn prepare_launch_request(
 
 pub(super) fn attach_parent_console() {}
 
+/// Returns `true` on Linux desktops that are not known to float all windows by
+/// default so tiling Wayland/X11 compositors (Niri, Sway, Hyprland, i3) float
+/// `glossa` on open without requiring a window rule.
+pub(super) fn should_float_on_open() -> bool {
+    desktop_prefers_float_on_open(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref())
+}
+
+fn desktop_prefers_float_on_open(xdg_current_desktop: Option<&str>) -> bool {
+    const FLOATING_DESKTOPS: &[&str] = &[
+        "GNOME",
+        "KDE",
+        "XFCE",
+        "Cinnamon",
+        "MATE",
+        "LXQt",
+        "LXDE",
+        "Budgie",
+        "Pantheon",
+        "Unity",
+        "Deepin",
+        "Enlightenment",
+    ];
+    let Some(desktops) = xdg_current_desktop else {
+        return true;
+    };
+    !desktops.split(':').any(|entry| {
+        FLOATING_DESKTOPS
+            .iter()
+            .any(|floating| entry.eq_ignore_ascii_case(floating))
+    })
+}
+
 /// Bounded length-prefixed framer run via `wl-paste --watch glossa --frame-stdin`.
 pub(super) fn run_frame_stdin() -> io::Result<()> {
     let state = std::env::var("CLIPBOARD_STATE").ok();
@@ -1032,5 +1064,18 @@ mod tests {
             parse_selection_bytes("  conserve \n".as_bytes()),
             Some("conserve".into())
         );
+    }
+
+    #[test]
+    fn desktop_prefers_float_on_open_skips_floating_desktops() {
+        assert!(desktop_prefers_float_on_open(None));
+        assert!(desktop_prefers_float_on_open(Some("")));
+        assert!(desktop_prefers_float_on_open(Some("niri")));
+        assert!(desktop_prefers_float_on_open(Some("Hyprland")));
+        assert!(desktop_prefers_float_on_open(Some("sway")));
+        assert!(!desktop_prefers_float_on_open(Some("GNOME")));
+        assert!(!desktop_prefers_float_on_open(Some("ubuntu:GNOME")));
+        assert!(!desktop_prefers_float_on_open(Some("KDE")));
+        assert!(!desktop_prefers_float_on_open(Some("XFCE")));
     }
 }

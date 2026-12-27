@@ -127,6 +127,13 @@ pub fn attach_parent_console() {
     imp::attach_parent_console();
 }
 
+/// Returns `true` when the current platform session should map with a
+/// temporary fixed size (`min_size == max_size`) so tiling window managers
+/// float the window on open before restoring resizable limits.
+pub fn should_float_on_open() -> bool {
+    imp::should_float_on_open()
+}
+
 /// Runs the internal `--frame-stdin` helper mode used by Linux Wayland clipboard watching.
 pub fn run_frame_stdin() -> io::Result<()> {
     imp::run_frame_stdin()

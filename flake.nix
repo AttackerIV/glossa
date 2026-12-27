@@ -15,7 +15,7 @@
       forEachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       sources = builtins.fromJSON (builtins.readFile ./nix/sources.json);
       cpuiOutputHashes = {
-        "cpui-0.4.3" = "sha256-DYmKu5luDCa6SJ2aPNStrY68skG7UdfMwsvJURrTaac=";
+        "cpui-0.4.3" = "sha256-IOjr5JcD2GmQOBo47yyFteCUPOPl4kf9f68GTAnOhf8=";
       };
     in
     {

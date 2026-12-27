@@ -84,6 +84,10 @@ pub(super) fn prepare_launch_request(
 
 pub(super) fn attach_parent_console() {}
 
+pub(super) fn should_float_on_open() -> bool {
+    false
+}
+
 pub(super) fn run_frame_stdin() -> io::Result<()> {
     Ok(())
 }

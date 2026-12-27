@@ -95,7 +95,8 @@ pub fn window_options(state: &AppState) -> Options {
         .size(state.width, state.height)
         .min_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         .decorations(false)
-        .always_on_top(true);
+        .always_on_top(true)
+        .float_on_open(platform::should_float_on_open());
 
     if let Some(icon) = app_icon_bitmap() {
         options = options.icon(icon);
