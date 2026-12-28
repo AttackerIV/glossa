@@ -12,6 +12,7 @@ use crate::clipboard::{normalize_bounded_selection, normalize_text, MAX_WATCH_CH
 use crate::theme::{Rgb, SystemTheme};
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Maximum raw UTF-16 byte payload accepted from the Windows clipboard (64 KiB).
 pub(crate) const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
@@ -229,8 +230,6 @@ pub(crate) struct ReaderCompatRule {
     pub cursor_exempt: bool,
     /// Copy chord dispatched after UIA returns `Unavailable`.
     pub copy_shortcut: CopyShortcut,
-    /// Extra settle wait after the clipboard sequence advances for multi-stage writers.
-    pub staged_write_ms: u64,
 }
 
 impl Default for ReaderCompatRule {
@@ -238,7 +237,6 @@ impl Default for ReaderCompatRule {
         Self {
             cursor_exempt: false,
             copy_shortcut: CopyShortcut::CtrlInsert,
-            staged_write_ms: 0,
         }
     }
 }
@@ -252,20 +250,85 @@ pub(crate) fn reader_compat_for_process(exe_name: Option<&str>) -> ReaderCompatR
         return ReaderCompatRule::default();
     };
     let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw);
-    match base.to_ascii_lowercase().as_str() {
-        "wps.exe" | "wpspdf.exe" | "acrobat.exe" | "acrord32.exe" | "foxitphantom.exe" => {
-            ReaderCompatRule {
-                cursor_exempt: true,
-                copy_shortcut: CopyShortcut::CtrlInsert,
-                staged_write_ms: 135,
-            }
+    let lower = base.to_ascii_lowercase();
+    let copy_shortcut = match lower.as_str() {
+        "acrobat.exe" | "acrord32.exe" | "foxitphantom.exe" => CopyShortcut::CtrlInsert,
+        "wps.exe" | "wpspdf.exe" | "wpsoffice.exe" => CopyShortcut::CtrlC,
+        "darkline.exe" | "darkline-desktop.exe" | "reader-desktop.exe" => CopyShortcut::CtrlC,
+        name if is_darkline_release(name) => CopyShortcut::CtrlC,
+        _ => return ReaderCompatRule::default(),
+    };
+    ReaderCompatRule {
+        cursor_exempt: true,
+        copy_shortcut,
+    }
+}
+
+// Only release basenames qualify for Ctrl+C. A broad darkline-* glob would
+// also match installers, unrelated tools and arbitrary renamed executables.
+fn is_darkline_release(name: &str) -> bool {
+    let Some((version, suffix)) = name
+        .strip_prefix("darkline-")
+        .and_then(|rest| rest.split_once("-windows-"))
+    else {
+        return false;
+    };
+    let Some(arch) = suffix.strip_suffix(".exe") else {
+        return false;
+    };
+    let arch = arch.strip_suffix("-portable").unwrap_or(arch);
+    matches!(arch, "x64" | "arm64")
+        && version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Both deadlines run from the same copy chord. Only a timely sequence
+/// change with missing text can extend the wait beyond the first deadline.
+#[derive(Default)]
+pub(crate) struct CopyWait {
+    waiting_for_text: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CopyPoll {
+    Wait,
+    Read,
+    Abort,
+}
+
+impl CopyWait {
+    pub(crate) fn poll(
+        &mut self,
+        elapsed: Duration,
+        sequence_changed: bool,
+        text_available: bool,
+    ) -> CopyPoll {
+        if elapsed > Duration::from_millis(700)
+            || (!self.waiting_for_text && elapsed > Duration::from_millis(220))
+        {
+            return CopyPoll::Abort;
         }
-        "darkline-desktop.exe" | "reader-desktop.exe" => ReaderCompatRule {
-            cursor_exempt: true,
-            copy_shortcut: CopyShortcut::CtrlC,
-            staged_write_ms: 0,
-        },
-        _ => ReaderCompatRule::default(),
+        if !sequence_changed {
+            return CopyPoll::Wait;
+        }
+        if text_available {
+            CopyPoll::Read
+        } else {
+            self.waiting_for_text = true;
+            CopyPoll::Wait
+        }
+    }
+
+    /// Eager writers such as Rune destroy their temporary owner HWND after
+    /// closing the clipboard. Once we wait for a later write, require positive
+    /// attribution before consuming text from that longer window.
+    pub(crate) fn accepts_owner(&self, target_pid: u32, owner_pid: Option<u32>) -> bool {
+        match owner_pid {
+            Some(pid) => pid == target_pid,
+            None => !self.waiting_for_text,
+        }
     }
 }
 
@@ -279,23 +342,23 @@ pub(crate) enum GestureKind {
     NonTextCursor,
 }
 
-/// Encodes foreground HWND and gesture cursor classification into a debounce token.
-pub(crate) fn encode_gesture_token(hwnd: isize, kind: GestureKind) -> String {
-    let flag = match kind {
-        GestureKind::TextCursor => 1,
-        GestureKind::NonTextCursor => 0,
-    };
-    format!("{hwnd}:{flag}")
+/// Keep the gesture ID separate from the UI request generation. Two drags
+/// can occur before the first one has produced a translation request.
+pub(crate) fn encode_gesture_token(hwnd: isize, kind: GestureKind, id: u64) -> String {
+    let flag = u8::from(kind == GestureKind::TextCursor);
+    format!("{hwnd}:{flag}:{id}")
 }
 
-/// Decodes a debounce token produced by [`encode_gesture_token`].
-pub(crate) fn decode_gesture_token(token: &str) -> (Option<isize>, bool) {
-    let Some((hwnd_str, flag_str)) = token.split_once(':') else {
-        let hwnd = token.parse::<isize>().ok().filter(|&h| h != 0);
-        return (hwnd, hwnd.is_some());
+pub(crate) fn decode_gesture_token(token: &str) -> Option<(isize, bool, u64)> {
+    let (hwnd, rest) = token.split_once(':')?;
+    let hwnd = hwnd.parse::<isize>().ok().filter(|&h| h != 0)?;
+    let (flag, id) = rest.split_once(':')?;
+    let saw_ibeam = match flag {
+        "1" => true,
+        "0" => false,
+        _ => return None,
     };
-    let hwnd = hwnd_str.parse::<isize>().ok().filter(|&h| h != 0);
-    (hwnd, flag_str == "1")
+    Some((hwnd, saw_ibeam, id.parse().ok()?))
 }
 
 /// Returns `true` when a completed mouse gesture may invoke synthetic copy fallback.
@@ -442,7 +505,7 @@ pub(crate) fn can_send_copy_fallback_to_foreground(
 pub(crate) trait SelectionBackend {
     fn is_foreground_self(&self) -> bool;
     fn allow_copy_fallback(&self) -> bool;
-    fn can_fallback_copy(&self) -> bool;
+    fn capture_is_current(&self) -> bool;
     fn read_uia_selection(&mut self) -> UiaOutcome;
     fn read_via_copy_fallback(&mut self) -> Option<String>;
 }
@@ -458,25 +521,26 @@ pub(crate) fn capture_selection_with_backend(
         return None;
     }
 
-    match backend.read_uia_selection() {
-        UiaOutcome::Text(raw) => return normalize_bounded_selection(&raw),
+    let raw = match backend.read_uia_selection() {
+        UiaOutcome::Text(raw) => raw,
+        UiaOutcome::Unavailable => {
+            if !backend.allow_copy_fallback()
+                || backend.is_foreground_self()
+                || !backend.capture_is_current()
+            {
+                return None;
+            }
+            backend.read_via_copy_fallback()?
+        }
         UiaOutcome::Empty
         | UiaOutcome::PasswordField
         | UiaOutcome::Oversized
         | UiaOutcome::Busy => return None,
-        UiaOutcome::Unavailable => {}
-    }
-
-    if !backend.allow_copy_fallback()
-        || backend.is_foreground_self()
-        || !backend.can_fallback_copy()
-    {
+    };
+    if !backend.capture_is_current() {
         return None;
     }
-
-    backend
-        .read_via_copy_fallback()
-        .and_then(|raw| normalize_bounded_selection(&raw))
+    normalize_bounded_selection(&raw)
 }
 
 #[cfg(test)]
@@ -755,8 +819,6 @@ mod tests {
     #[test]
     fn reader_compat_table_is_minimal_and_defaults_safely_to_ctrl_insert() {
         for path in [
-            r"C:\Program Files\WPS Office\wps.exe",
-            r"C:\Program Files\WPS Office\WPSPDF.EXE",
             r"C:\Program Files\Adobe\Acrobat\Acrobat.exe",
             r"C:\Program Files (x86)\Adobe\AcroRd32.exe",
             r"C:\Program Files\Foxit\FoxitPhantom.exe",
@@ -764,17 +826,21 @@ mod tests {
             let rule = reader_compat_for_process(Some(path));
             assert!(rule.cursor_exempt, "expected cursor_exempt for {path}");
             assert_eq!(rule.copy_shortcut, CopyShortcut::CtrlInsert);
-            assert_eq!(rule.staged_write_ms, 135);
         }
 
         for path in [
+            r"C:\Program Files\WPS Office\wps.exe",
+            r"C:\Program Files\WPS Office\WPSPDF.EXE",
+            "wpsoffice.exe",
+            "darkline.exe",
+            r"C:\Downloads\darkline-1.7.7-windows-x64-portable.exe",
+            "Downloads/Darkline-1.7.9-windows-arm64.exe",
             r"C:\Program Files\Darkline\darkline-desktop.exe",
             r"D:\dev\target\reader-desktop.exe",
         ] {
             let rule = reader_compat_for_process(Some(path));
             assert!(rule.cursor_exempt, "expected cursor_exempt for {path}");
             assert_eq!(rule.copy_shortcut, CopyShortcut::CtrlC);
-            assert_eq!(rule.staged_write_ms, 0);
         }
 
         for unknown in [
@@ -782,6 +848,11 @@ mod tests {
             Some(""),
             Some(r"C:\Windows\System32\cmd.exe"),
             Some("WindowsTerminal.exe"),
+            Some("darkline-setup-1.7.9-windows-x64.exe"),
+            Some("darkline-terminal.exe"),
+            Some("darkline-1..7-windows-x64.exe"),
+            Some("darkline-1.7.9-windows-x64-setup.exe"),
+            Some("darkline-1.7.9-windows-x64.exe.bak"),
             Some("herdr-app.exe"),
             Some("zotero.exe"),
             Some("chrome.exe"),
@@ -812,23 +883,68 @@ mod tests {
     }
 
     #[test]
-    fn gesture_token_round_trips_hwnd_and_cursor_flag() {
-        let t_text = encode_gesture_token(42, GestureKind::TextCursor);
-        assert_eq!(decode_gesture_token(&t_text), (Some(42), true));
+    fn gesture_token_round_trips_and_rejects_missing_context() {
+        for kind in [GestureKind::TextCursor, GestureKind::NonTextCursor] {
+            let token = encode_gesture_token(42, kind, 7);
+            assert_eq!(
+                decode_gesture_token(&token),
+                Some((42, kind == GestureKind::TextCursor, 7))
+            );
+        }
+        for invalid in ["0:1:7", "bad", "99", "42:1", "42:2:7", "42:1:bad"] {
+            assert_eq!(decode_gesture_token(invalid), None);
+        }
+    }
 
-        let t_non = encode_gesture_token(42, GestureKind::NonTextCursor);
-        assert_eq!(decode_gesture_token(&t_non), (Some(42), false));
+    #[test]
+    fn copy_wait_ignores_old_text_and_reads_fresh_text_immediately() {
+        let mut wait = CopyWait::default();
+        assert_eq!(
+            wait.poll(Duration::from_millis(10), false, true),
+            CopyPoll::Wait
+        );
+        assert_eq!(
+            wait.poll(Duration::from_millis(20), true, true),
+            CopyPoll::Read
+        );
+    }
 
-        assert_eq!(decode_gesture_token("0:1"), (None, true));
-        assert_eq!(decode_gesture_token("bad"), (None, false));
-        // Legacy HWND-only token defaults to text cursor.
-        assert_eq!(decode_gesture_token("99"), (Some(99), true));
+    #[test]
+    fn copy_wait_extends_only_for_a_timely_change_and_never_restarts_the_budget() {
+        let ms = Duration::from_millis;
+        let mut wait = CopyWait::default();
+        assert_eq!(wait.poll(ms(221), false, true), CopyPoll::Abort);
+        assert_eq!(wait.poll(ms(221), true, true), CopyPoll::Abort);
+
+        let mut delayed = CopyWait::default();
+        assert_eq!(delayed.poll(ms(10), true, false), CopyPoll::Wait);
+        assert_eq!(delayed.poll(ms(320), true, true), CopyPoll::Read);
+
+        let mut timeout = CopyWait::default();
+        assert_eq!(timeout.poll(ms(200), true, false), CopyPoll::Wait);
+        assert_eq!(timeout.poll(ms(690), true, false), CopyPoll::Wait);
+        assert_eq!(timeout.poll(ms(701), true, true), CopyPoll::Abort);
+    }
+
+    #[test]
+    fn copy_wait_rejects_foreign_writers_and_requires_an_owner_after_a_gap() {
+        let mut wait = CopyWait::default();
+        assert!(wait.accepts_owner(12, None));
+        assert!(!wait.accepts_owner(12, Some(34)));
+        assert_eq!(
+            wait.poll(Duration::from_millis(10), true, false),
+            CopyPoll::Wait
+        );
+        assert!(!wait.accepts_owner(12, None));
+        assert!(!wait.accepts_owner(12, Some(34)));
+        assert!(wait.accepts_owner(12, Some(12)));
     }
 
     struct FakeSelectionBackend {
         self_foreground: bool,
         allow_fallback: bool,
-        fallback_allowed: bool,
+        current: bool,
+        cancel_during_copy: bool,
         uia: UiaOutcome,
         fallback: Option<String>,
         uia_calls: usize,
@@ -844,8 +960,8 @@ mod tests {
             self.allow_fallback
         }
 
-        fn can_fallback_copy(&self) -> bool {
-            self.fallback_allowed
+        fn capture_is_current(&self) -> bool {
+            self.current
         }
 
         fn read_uia_selection(&mut self) -> UiaOutcome {
@@ -855,6 +971,9 @@ mod tests {
 
         fn read_via_copy_fallback(&mut self) -> Option<String> {
             self.fallback_calls += 1;
+            if self.cancel_during_copy {
+                self.current = false;
+            }
             self.fallback.clone()
         }
     }
@@ -865,7 +984,8 @@ mod tests {
         let mut backend = FakeSelectionBackend {
             self_foreground: false,
             allow_fallback: false,
-            fallback_allowed: false,
+            current: true,
+            cancel_during_copy: false,
             uia: UiaOutcome::Text("  conserve  ".into()),
             fallback: Some("should not run".into()),
             uia_calls: 0,
@@ -878,11 +998,16 @@ mod tests {
         assert_eq!(backend.uia_calls, 1);
         assert_eq!(backend.fallback_calls, 0);
 
+        backend.current = false;
+        assert_eq!(capture_selection_with_backend(&mut backend), None);
+        assert_eq!(backend.fallback_calls, 0);
+
         // 2. Password field aborts immediately without falling back.
         let mut pw_backend = FakeSelectionBackend {
             self_foreground: false,
             allow_fallback: true,
-            fallback_allowed: true,
+            current: true,
+            cancel_during_copy: false,
             uia: UiaOutcome::PasswordField,
             fallback: Some("leaked".into()),
             uia_calls: 0,
@@ -896,7 +1021,8 @@ mod tests {
         let mut fb_backend = FakeSelectionBackend {
             self_foreground: false,
             allow_fallback: true,
-            fallback_allowed: true,
+            current: true,
+            cancel_during_copy: false,
             uia: UiaOutcome::Unavailable,
             fallback: Some("  marginal   gloss ".into()),
             uia_calls: 0,
@@ -909,11 +1035,17 @@ mod tests {
         assert_eq!(fb_backend.uia_calls, 1);
         assert_eq!(fb_backend.fallback_calls, 1);
 
+        // A new gesture or a foreground change also invalidates an in-flight copy.
+        fb_backend.cancel_during_copy = true;
+        assert_eq!(capture_selection_with_backend(&mut fb_backend), None);
+        assert_eq!(fb_backend.fallback_calls, 2);
+
         // 4. UIA unavailable with unstable/null foreground aborts instead of sending fallback.
         let mut changed_backend = FakeSelectionBackend {
             self_foreground: false,
             allow_fallback: true,
-            fallback_allowed: false,
+            current: false,
+            cancel_during_copy: false,
             uia: UiaOutcome::Unavailable,
             fallback: Some("should not run".into()),
             uia_calls: 0,
@@ -927,7 +1059,8 @@ mod tests {
         let mut self_backend = FakeSelectionBackend {
             self_foreground: true,
             allow_fallback: true,
-            fallback_allowed: true,
+            current: true,
+            cancel_during_copy: false,
             uia: UiaOutcome::Text("self".into()),
             fallback: Some("self".into()),
             uia_calls: 0,
@@ -947,7 +1080,8 @@ mod tests {
             let mut backend = FakeSelectionBackend {
                 self_foreground: false,
                 allow_fallback: true,
-                fallback_allowed: true,
+                current: true,
+                cancel_during_copy: false,
                 uia: outcome,
                 fallback: Some("should not run".into()),
                 uia_calls: 0,
@@ -962,7 +1096,8 @@ mod tests {
         let mut uia_only_backend = FakeSelectionBackend {
             self_foreground: false,
             allow_fallback: false,
-            fallback_allowed: true,
+            current: true,
+            cancel_during_copy: false,
             uia: UiaOutcome::Unavailable,
             fallback: Some("should not run".into()),
             uia_calls: 0,
