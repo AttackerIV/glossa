@@ -7,11 +7,13 @@
 //! capture.
 
 use super::windows_logic::{
-    can_send_copy_fallback_to_foreground, capture_selection_with_backend, classify_uia_selection,
-    decode_utf16_clipboard_units, resolve_local_app_data_state_path,
-    rewrite_windows_launch_request, should_ignore_sequence, system_theme_from_registry,
-    ClipboardPrivacyFlags, MouseEvent, MouseGestureTracker, MouseThresholds, SelectionBackend,
-    UiaOutcome, MAX_CLIPBOARD_BYTES,
+    allow_copy_fallback_for_gesture, can_send_copy_fallback_to_foreground,
+    capture_selection_with_backend, classify_uia_selection, decode_gesture_token,
+    decode_utf16_clipboard_units, encode_gesture_token, reader_compat_for_process,
+    resolve_local_app_data_state_path, rewrite_windows_launch_request, should_ignore_sequence,
+    system_theme_from_registry, ClipboardPrivacyFlags, CopyShortcut, MouseEvent,
+    MouseGestureTracker, MouseThresholds, ReaderCompatRule, SelectionBackend, UiaOutcome,
+    MAX_CLIPBOARD_BYTES,
 };
 use crate::cli::LaunchRequest;
 use crate::clipboard::{
@@ -27,9 +29,9 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_SUCCESS, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_SUCCESS, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -44,15 +46,19 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_GridPatternId,
     UIA_SelectionPatternId, UIA_TextPatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_INSERT,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_C, VK_CONTROL,
+    VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+    VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -198,7 +204,7 @@ pub(super) fn read_selection(
         SelectionSource::Clipboard => read_clipboard_text(None),
         SelectionSource::Selection => {
             let uia = UiaClient::new();
-            capture_foreground_selection(None, uia.as_ref(), None)
+            capture_foreground_selection(None, uia.as_ref(), None, true)
         }
     };
     Ok(text)
@@ -876,12 +882,59 @@ fn release_key_flags(vk: VIRTUAL_KEY) -> KEYBD_EVENT_FLAGS {
     }
 }
 
-/// Sends an atomic `Ctrl+Insert` copy chord (with `KEYEVENTF_EXTENDEDKEY` on
-/// `VK_INSERT` so it routes to the dedicated Insert key regardless of NumLock).
-///
-/// Using `Ctrl+Insert` instead of `Ctrl+C` copies selected text across standard
-/// Windows apps while never sending `SIGINT` to terminals.
-fn dispatch_atomic_ctrl_insert() {
+struct ProcessHandleGuard(HANDLE);
+
+impl Drop for ProcessHandleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn foreground_process_name(hwnd: HWND) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = ProcessHandleGuard(handle);
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn sleep_cancellable(duration: Duration, stop: Option<&AtomicBool>) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(15)));
+    }
+    !stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+/// Sends an atomic copy chord (`Ctrl+Insert` by default with
+/// `KEYEVENTF_EXTENDEDKEY` so terminals never receive `SIGINT`, or opt-in
+/// `Ctrl+C` for verified non-terminal readers such as Darkline).
+fn dispatch_atomic_copy(shortcut: CopyShortcut) {
     let mut inputs = Vec::with_capacity(18);
     let release_modifiers = [
         VK_LSHIFT,
@@ -908,11 +961,19 @@ fn dispatch_atomic_ctrl_insert() {
     }
 
     inputs.push(key_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)));
-    inputs.push(key_input(VK_INSERT, KEYEVENTF_EXTENDEDKEY));
-    inputs.push(key_input(
-        VK_INSERT,
-        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
-    ));
+    match shortcut {
+        CopyShortcut::CtrlInsert => {
+            inputs.push(key_input(VK_INSERT, KEYEVENTF_EXTENDEDKEY));
+            inputs.push(key_input(
+                VK_INSERT,
+                KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+            ));
+        }
+        CopyShortcut::CtrlC => {
+            inputs.push(key_input(VK_C, KEYBD_EVENT_FLAGS(0)));
+            inputs.push(key_input(VK_C, KEYEVENTF_KEYUP));
+        }
+    }
     inputs.push(key_input(VK_CONTROL, KEYEVENTF_KEYUP));
 
     unsafe {
@@ -924,11 +985,17 @@ struct WinSelectionBackend<'a> {
     stop: Option<&'a AtomicBool>,
     uia: Option<&'a UiaClient>,
     expected_foreground: Option<isize>,
+    allow_fallback: bool,
+    rule: ReaderCompatRule,
 }
 
 impl SelectionBackend for WinSelectionBackend<'_> {
     fn is_foreground_self(&self) -> bool {
         is_foreground_window_self()
+    }
+
+    fn allow_copy_fallback(&self) -> bool {
+        self.allow_fallback
     }
 
     fn can_fallback_copy(&self) -> bool {
@@ -945,7 +1012,7 @@ impl SelectionBackend for WinSelectionBackend<'_> {
 
     fn read_via_copy_fallback(&mut self) -> Option<String> {
         let before_seq = unsafe { GetClipboardSequenceNumber() };
-        dispatch_atomic_ctrl_insert();
+        dispatch_atomic_copy(self.rule.copy_shortcut);
 
         let timeout = if before_seq == 0 {
             COPY_FALLBACK_ZERO_SEQ_WAIT
@@ -971,7 +1038,12 @@ impl SelectionBackend for WinSelectionBackend<'_> {
         if before_seq != 0 && observed_seq == before_seq {
             return None;
         }
-        if before_seq == 0 {
+        if self.rule.staged_write_ms > 0
+            && !sleep_cancellable(Duration::from_millis(self.rule.staged_write_ms), self.stop)
+        {
+            return None;
+        }
+        if before_seq == 0 || self.rule.staged_write_ms > 0 {
             observed_seq = unsafe { GetClipboardSequenceNumber() };
         }
         if observed_seq != 0 {
@@ -986,11 +1058,18 @@ fn capture_foreground_selection(
     stop: Option<&AtomicBool>,
     uia: Option<&UiaClient>,
     expected_foreground: Option<isize>,
+    force_allow_fallback: bool,
 ) -> Option<String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    let exe_name = foreground_process_name(hwnd);
+    let rule = reader_compat_for_process(exe_name.as_deref());
+    let allow_fallback = allow_copy_fallback_for_gesture(force_allow_fallback, rule);
     let mut backend = WinSelectionBackend {
         stop,
         uia,
         expected_foreground,
+        allow_fallback,
+        rule,
     };
     capture_selection_with_backend(&mut backend)
 }
@@ -1074,11 +1153,11 @@ unsafe extern "system" fn low_level_mouse_proc(
                                 is_ibeam,
                             },
                         };
-                        if ctx.tracker.on_event(ev) {
+                        if let Some(kind) = ctx.tracker.on_event(ev) {
                             let generation = ctx.latest_generation.load(Ordering::Relaxed);
                             let gesture_hwnd = GetForegroundWindow().0 as isize;
                             let _ = ctx.debounce_tx.send(DebounceInput::Text {
-                                text: gesture_hwnd.to_string(),
+                                text: encode_gesture_token(gesture_hwnd, kind),
                                 generation,
                             });
                         }
@@ -1128,11 +1207,12 @@ fn start_select_watch(
                 if window_focused.load(Ordering::Relaxed) {
                     return;
                 }
-                let expected_foreground = gesture_token.parse::<isize>().ok().filter(|&h| h != 0);
+                let (expected_foreground, saw_ibeam) = decode_gesture_token(&gesture_token);
                 let Some(raw) = capture_foreground_selection(
                     Some(&stop_worker),
                     uia.as_ref(),
                     expected_foreground,
+                    saw_ibeam,
                 ) else {
                     return;
                 };

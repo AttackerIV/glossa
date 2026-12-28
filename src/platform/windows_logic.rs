@@ -213,8 +213,101 @@ struct LastClick {
     time_ms: u32,
 }
 
-/// Lock-free state machine that detects text-cursor (`IDC_IBEAM`) drag-select
-/// and double-click gestures while ignoring ordinary clicks and non-text drags.
+/// Copy key chord used by the Windows selection capture fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyShortcut {
+    /// Default safe chord across standard Windows apps and terminals (never sends `SIGINT`).
+    CtrlInsert,
+    /// Explicit opt-in for verified non-terminal readers that bind only `Ctrl+C`.
+    CtrlC,
+}
+
+/// Built-in, zero-config compatibility policy for verified Windows readers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReaderCompatRule {
+    /// Allows drag/double-click fallback capture even when the cursor is not `IDC_IBEAM`.
+    pub cursor_exempt: bool,
+    /// Copy chord dispatched after UIA returns `Unavailable`.
+    pub copy_shortcut: CopyShortcut,
+    /// Extra settle wait after the clipboard sequence advances for multi-stage writers.
+    pub staged_write_ms: u64,
+}
+
+impl Default for ReaderCompatRule {
+    fn default() -> Self {
+        Self {
+            cursor_exempt: false,
+            copy_shortcut: CopyShortcut::CtrlInsert,
+            staged_write_ms: 0,
+        }
+    }
+}
+
+/// Resolves the built-in compatibility policy for a foreground executable path or name.
+///
+/// Only evidence-backed readers are listed here; every unlisted process (including
+/// unknown terminals) defaults to `IDC_IBEAM` gating and `Ctrl+Insert` fallback.
+pub(crate) fn reader_compat_for_process(exe_name: Option<&str>) -> ReaderCompatRule {
+    let Some(raw) = exe_name else {
+        return ReaderCompatRule::default();
+    };
+    let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw);
+    match base.to_ascii_lowercase().as_str() {
+        "wps.exe" | "wpspdf.exe" | "acrobat.exe" | "acrord32.exe" | "foxitphantom.exe" => {
+            ReaderCompatRule {
+                cursor_exempt: true,
+                copy_shortcut: CopyShortcut::CtrlInsert,
+                staged_write_ms: 135,
+            }
+        }
+        "darkline-desktop.exe" | "reader-desktop.exe" => ReaderCompatRule {
+            cursor_exempt: true,
+            copy_shortcut: CopyShortcut::CtrlC,
+            staged_write_ms: 0,
+        },
+        _ => ReaderCompatRule::default(),
+    }
+}
+
+/// Classification of a completed mouse drag or double-click gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GestureKind {
+    /// Standard `IDC_IBEAM` cursor was observed during the gesture.
+    TextCursor,
+    /// Only non-`IDC_IBEAM` cursors were observed; eligible for UIA-only probing
+    /// unless the foreground reader is explicitly cursor-exempt.
+    NonTextCursor,
+}
+
+/// Encodes foreground HWND and gesture cursor classification into a debounce token.
+pub(crate) fn encode_gesture_token(hwnd: isize, kind: GestureKind) -> String {
+    let flag = match kind {
+        GestureKind::TextCursor => 1,
+        GestureKind::NonTextCursor => 0,
+    };
+    format!("{hwnd}:{flag}")
+}
+
+/// Decodes a debounce token produced by [`encode_gesture_token`].
+pub(crate) fn decode_gesture_token(token: &str) -> (Option<isize>, bool) {
+    let Some((hwnd_str, flag_str)) = token.split_once(':') else {
+        let hwnd = token.parse::<isize>().ok().filter(|&h| h != 0);
+        return (hwnd, hwnd.is_some());
+    };
+    let hwnd = hwnd_str.parse::<isize>().ok().filter(|&h| h != 0);
+    (hwnd, flag_str == "1")
+}
+
+/// Returns `true` when a completed mouse gesture may invoke synthetic copy fallback.
+pub(crate) const fn allow_copy_fallback_for_gesture(
+    saw_ibeam: bool,
+    rule: ReaderCompatRule,
+) -> bool {
+    saw_ibeam || rule.cursor_exempt
+}
+
+/// Lock-free state machine that classifies drag-select and double-click gestures
+/// by whether `IDC_IBEAM` was observed, while ignoring ordinary single clicks.
 #[derive(Debug, Clone)]
 pub(crate) struct MouseGestureTracker {
     thresholds: MouseThresholds,
@@ -237,9 +330,9 @@ impl MouseGestureTracker {
         }
     }
 
-    /// Processes one mouse event and returns `true` when a text selection
-    /// gesture (drag or double-click with `IDC_IBEAM` observed) has completed.
-    pub(crate) fn on_event(&mut self, event: MouseEvent) -> bool {
+    /// Processes one mouse event and returns the completed [`GestureKind`] on a
+    /// drag or double-click, or `None` while tracking or on an ordinary click.
+    pub(crate) fn on_event(&mut self, event: MouseEvent) -> Option<GestureKind> {
         match event {
             MouseEvent::LeftDown { x, y, is_ibeam, .. } => {
                 self.press = Some(ActivePress {
@@ -248,7 +341,7 @@ impl MouseGestureTracker {
                     saw_ibeam: is_ibeam,
                     dragged: false,
                 });
-                false
+                None
             }
             MouseEvent::Move { x, y, is_ibeam } => {
                 if let Some(press) = &mut self.press {
@@ -259,7 +352,7 @@ impl MouseGestureTracker {
                         press.dragged = true;
                     }
                 }
-                false
+                None
             }
             MouseEvent::LeftUp {
                 x,
@@ -267,9 +360,7 @@ impl MouseGestureTracker {
                 time_ms,
                 is_ibeam,
             } => {
-                let Some(mut press) = self.press.take() else {
-                    return false;
-                };
+                let mut press = self.press.take()?;
                 press.saw_ibeam |= is_ibeam;
 
                 let is_drag = press.dragged
@@ -277,7 +368,11 @@ impl MouseGestureTracker {
                     || (y - press.down_y).abs() >= self.thresholds.drag_y;
                 if is_drag {
                     self.last_click = None;
-                    return press.saw_ibeam;
+                    return Some(if press.saw_ibeam {
+                        GestureKind::TextCursor
+                    } else {
+                        GestureKind::NonTextCursor
+                    });
                 }
 
                 let is_double_click = self.last_click.is_some_and(|prev| {
@@ -287,11 +382,15 @@ impl MouseGestureTracker {
                 });
                 if is_double_click {
                     self.last_click = None;
-                    return press.saw_ibeam;
+                    return Some(if press.saw_ibeam {
+                        GestureKind::TextCursor
+                    } else {
+                        GestureKind::NonTextCursor
+                    });
                 }
 
                 self.last_click = Some(LastClick { x, y, time_ms });
-                false
+                None
             }
         }
     }
@@ -342,15 +441,16 @@ pub(crate) fn can_send_copy_fallback_to_foreground(
 /// and structural guards are unit-tested without COM or synthetic input hardware.
 pub(crate) trait SelectionBackend {
     fn is_foreground_self(&self) -> bool;
+    fn allow_copy_fallback(&self) -> bool;
     fn can_fallback_copy(&self) -> bool;
     fn read_uia_selection(&mut self) -> UiaOutcome;
     fn read_via_copy_fallback(&mut self) -> Option<String>;
 }
 
-/// Orchestrates ADR-0003's UIA-first selection capture with atomic
-/// `SendInput(Ctrl+Insert)` fallback and structural-only guards (self-window
-/// skip, UIA empty/password/oversized/busy short-circuits, and foreground
-/// stability check).
+/// Orchestrates ADR-0003's UIA-first selection capture with atomic synthetic
+/// copy fallback (default `Ctrl+Insert`, opt-in `Ctrl+C` for verified readers)
+/// and structural guards (self-window skip, UIA empty/password/oversized/busy
+/// short-circuits, cursor/policy gating, and foreground stability check).
 pub(crate) fn capture_selection_with_backend(
     backend: &mut impl SelectionBackend,
 ) -> Option<String> {
@@ -367,7 +467,10 @@ pub(crate) fn capture_selection_with_backend(
         UiaOutcome::Unavailable => {}
     }
 
-    if backend.is_foreground_self() || !backend.can_fallback_copy() {
+    if !backend.allow_copy_fallback()
+        || backend.is_foreground_self()
+        || !backend.can_fallback_copy()
+    {
         return None;
     }
 
@@ -506,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_gesture_tracker_triggers_only_on_ibeam_drag_or_double_click() {
+    fn mouse_gesture_tracker_classifies_drag_and_double_click_by_cursor() {
         let mut tracker = MouseGestureTracker::new(MouseThresholds {
             drag_x: 4,
             drag_y: 4,
@@ -515,100 +618,216 @@ mod tests {
             dblclick_ms: 400,
         });
 
-        // Non-I-beam drag (e.g., scrollbar or window move) is ignored.
-        assert!(!tracker.on_event(MouseEvent::LeftDown {
-            x: 10,
-            y: 10,
-            time_ms: 100,
-            is_ibeam: false,
-        }));
-        assert!(!tracker.on_event(MouseEvent::Move {
-            x: 80,
-            y: 10,
-            is_ibeam: false,
-        }));
-        assert!(!tracker.on_event(MouseEvent::LeftUp {
-            x: 80,
-            y: 10,
-            time_ms: 200,
-            is_ibeam: false,
-        }));
+        // Non-I-beam drag emits NonTextCursor (eligible for UIA-only probe or cursor-exempt readers).
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftDown {
+                x: 10,
+                y: 10,
+                time_ms: 100,
+                is_ibeam: false,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::Move {
+                x: 80,
+                y: 10,
+                is_ibeam: false,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftUp {
+                x: 80,
+                y: 10,
+                time_ms: 200,
+                is_ibeam: false,
+            }),
+            Some(GestureKind::NonTextCursor)
+        );
 
-        // I-beam drag past threshold triggers on LeftUp.
-        assert!(!tracker.on_event(MouseEvent::LeftDown {
-            x: 10,
-            y: 10,
-            time_ms: 500,
-            is_ibeam: true,
-        }));
-        assert!(!tracker.on_event(MouseEvent::Move {
-            x: 50,
-            y: 12,
-            is_ibeam: true,
-        }));
-        assert!(tracker.on_event(MouseEvent::LeftUp {
-            x: 50,
-            y: 12,
-            time_ms: 620,
-            is_ibeam: false,
-        }));
+        // I-beam drag past threshold emits TextCursor on LeftUp.
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftDown {
+                x: 10,
+                y: 10,
+                time_ms: 500,
+                is_ibeam: true,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::Move {
+                x: 50,
+                y: 12,
+                is_ibeam: true,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftUp {
+                x: 50,
+                y: 12,
+                time_ms: 620,
+                is_ibeam: false,
+            }),
+            Some(GestureKind::TextCursor)
+        );
 
         // Single click without drag does NOT trigger; second click within
-        // double-click window & bounds triggers.
-        assert!(!tracker.on_event(MouseEvent::LeftDown {
-            x: 100,
-            y: 100,
-            time_ms: 1000,
-            is_ibeam: true,
-        }));
-        assert!(!tracker.on_event(MouseEvent::LeftUp {
-            x: 101,
-            y: 100,
-            time_ms: 1030,
-            is_ibeam: true,
-        }));
-        assert!(!tracker.on_event(MouseEvent::LeftDown {
-            x: 102,
-            y: 101,
-            time_ms: 1200,
-            is_ibeam: true,
-        }));
-        assert!(tracker.on_event(MouseEvent::LeftUp {
-            x: 102,
-            y: 101,
-            time_ms: 1230,
-            is_ibeam: true,
-        }));
+        // double-click window & bounds triggers with its cursor classification.
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftDown {
+                x: 100,
+                y: 100,
+                time_ms: 1000,
+                is_ibeam: true,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftUp {
+                x: 101,
+                y: 100,
+                time_ms: 1030,
+                is_ibeam: true,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftDown {
+                x: 102,
+                y: 101,
+                time_ms: 1200,
+                is_ibeam: true,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftUp {
+                x: 102,
+                y: 101,
+                time_ms: 1230,
+                is_ibeam: true,
+            }),
+            Some(GestureKind::TextCursor)
+        );
 
         // Clicks separated by more than dblclick_ms do not trigger.
-        assert!(!tracker.on_event(MouseEvent::LeftDown {
-            x: 200,
-            y: 200,
-            time_ms: 2000,
-            is_ibeam: true,
-        }));
-        assert!(!tracker.on_event(MouseEvent::LeftUp {
-            x: 200,
-            y: 200,
-            time_ms: 2020,
-            is_ibeam: true,
-        }));
-        assert!(!tracker.on_event(MouseEvent::LeftDown {
-            x: 200,
-            y: 200,
-            time_ms: 2600,
-            is_ibeam: true,
-        }));
-        assert!(!tracker.on_event(MouseEvent::LeftUp {
-            x: 200,
-            y: 200,
-            time_ms: 2620,
-            is_ibeam: true,
-        }));
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftDown {
+                x: 200,
+                y: 200,
+                time_ms: 2000,
+                is_ibeam: true,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftUp {
+                x: 200,
+                y: 200,
+                time_ms: 2020,
+                is_ibeam: true,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftDown {
+                x: 200,
+                y: 200,
+                time_ms: 2600,
+                is_ibeam: true,
+            }),
+            None
+        );
+        assert_eq!(
+            tracker.on_event(MouseEvent::LeftUp {
+                x: 200,
+                y: 200,
+                time_ms: 2620,
+                is_ibeam: true,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn reader_compat_table_is_minimal_and_defaults_safely_to_ctrl_insert() {
+        for path in [
+            r"C:\Program Files\WPS Office\wps.exe",
+            r"C:\Program Files\WPS Office\WPSPDF.EXE",
+            r"C:\Program Files\Adobe\Acrobat\Acrobat.exe",
+            r"C:\Program Files (x86)\Adobe\AcroRd32.exe",
+            r"C:\Program Files\Foxit\FoxitPhantom.exe",
+        ] {
+            let rule = reader_compat_for_process(Some(path));
+            assert!(rule.cursor_exempt, "expected cursor_exempt for {path}");
+            assert_eq!(rule.copy_shortcut, CopyShortcut::CtrlInsert);
+            assert_eq!(rule.staged_write_ms, 135);
+        }
+
+        for path in [
+            r"C:\Program Files\Darkline\darkline-desktop.exe",
+            r"D:\dev\target\reader-desktop.exe",
+        ] {
+            let rule = reader_compat_for_process(Some(path));
+            assert!(rule.cursor_exempt, "expected cursor_exempt for {path}");
+            assert_eq!(rule.copy_shortcut, CopyShortcut::CtrlC);
+            assert_eq!(rule.staged_write_ms, 0);
+        }
+
+        for unknown in [
+            None,
+            Some(""),
+            Some(r"C:\Windows\System32\cmd.exe"),
+            Some("WindowsTerminal.exe"),
+            Some("herdr-app.exe"),
+            Some("zotero.exe"),
+            Some("chrome.exe"),
+        ] {
+            assert_eq!(
+                reader_compat_for_process(unknown),
+                ReaderCompatRule::default(),
+                "unexpected rule for {unknown:?}"
+            );
+        }
+
+        assert!(allow_copy_fallback_for_gesture(
+            true,
+            ReaderCompatRule::default()
+        ));
+        assert!(!allow_copy_fallback_for_gesture(
+            false,
+            ReaderCompatRule::default()
+        ));
+        assert!(allow_copy_fallback_for_gesture(
+            false,
+            reader_compat_for_process(Some("wpspdf.exe"))
+        ));
+        assert!(allow_copy_fallback_for_gesture(
+            false,
+            reader_compat_for_process(Some("darkline-desktop.exe"))
+        ));
+    }
+
+    #[test]
+    fn gesture_token_round_trips_hwnd_and_cursor_flag() {
+        let t_text = encode_gesture_token(42, GestureKind::TextCursor);
+        assert_eq!(decode_gesture_token(&t_text), (Some(42), true));
+
+        let t_non = encode_gesture_token(42, GestureKind::NonTextCursor);
+        assert_eq!(decode_gesture_token(&t_non), (Some(42), false));
+
+        assert_eq!(decode_gesture_token("0:1"), (None, true));
+        assert_eq!(decode_gesture_token("bad"), (None, false));
+        // Legacy HWND-only token defaults to text cursor.
+        assert_eq!(decode_gesture_token("99"), (Some(99), true));
     }
 
     struct FakeSelectionBackend {
         self_foreground: bool,
+        allow_fallback: bool,
         fallback_allowed: bool,
         uia: UiaOutcome,
         fallback: Option<String>,
@@ -619,6 +838,10 @@ mod tests {
     impl SelectionBackend for FakeSelectionBackend {
         fn is_foreground_self(&self) -> bool {
             self.self_foreground
+        }
+
+        fn allow_copy_fallback(&self) -> bool {
+            self.allow_fallback
         }
 
         fn can_fallback_copy(&self) -> bool {
@@ -641,6 +864,7 @@ mod tests {
         // 1. UIA hit returns text and never triggers synthetic fallback.
         let mut backend = FakeSelectionBackend {
             self_foreground: false,
+            allow_fallback: false,
             fallback_allowed: false,
             uia: UiaOutcome::Text("  conserve  ".into()),
             fallback: Some("should not run".into()),
@@ -657,6 +881,7 @@ mod tests {
         // 2. Password field aborts immediately without falling back.
         let mut pw_backend = FakeSelectionBackend {
             self_foreground: false,
+            allow_fallback: true,
             fallback_allowed: true,
             uia: UiaOutcome::PasswordField,
             fallback: Some("leaked".into()),
@@ -667,9 +892,10 @@ mod tests {
         assert_eq!(pw_backend.uia_calls, 1);
         assert_eq!(pw_backend.fallback_calls, 0);
 
-        // 3. UIA unavailable falls back to synthetic Ctrl+Insert when foreground is stable.
+        // 3. UIA unavailable falls back to synthetic copy when policy and foreground allow.
         let mut fb_backend = FakeSelectionBackend {
             self_foreground: false,
+            allow_fallback: true,
             fallback_allowed: true,
             uia: UiaOutcome::Unavailable,
             fallback: Some("  marginal   gloss ".into()),
@@ -686,6 +912,7 @@ mod tests {
         // 4. UIA unavailable with unstable/null foreground aborts instead of sending fallback.
         let mut changed_backend = FakeSelectionBackend {
             self_foreground: false,
+            allow_fallback: true,
             fallback_allowed: false,
             uia: UiaOutcome::Unavailable,
             fallback: Some("should not run".into()),
@@ -699,6 +926,7 @@ mod tests {
         // 5. Self-window foreground skips both UIA and fallback.
         let mut self_backend = FakeSelectionBackend {
             self_foreground: true,
+            allow_fallback: true,
             fallback_allowed: true,
             uia: UiaOutcome::Text("self".into()),
             fallback: Some("self".into()),
@@ -718,6 +946,7 @@ mod tests {
         ] {
             let mut backend = FakeSelectionBackend {
                 self_foreground: false,
+                allow_fallback: true,
                 fallback_allowed: true,
                 uia: outcome,
                 fallback: Some("should not run".into()),
@@ -728,6 +957,20 @@ mod tests {
             assert_eq!(backend.uia_calls, 1);
             assert_eq!(backend.fallback_calls, 0);
         }
+
+        // 7. Non-I-beam UIA-only probe never invokes synthetic copy fallback when UIA is unavailable.
+        let mut uia_only_backend = FakeSelectionBackend {
+            self_foreground: false,
+            allow_fallback: false,
+            fallback_allowed: true,
+            uia: UiaOutcome::Unavailable,
+            fallback: Some("should not run".into()),
+            uia_calls: 0,
+            fallback_calls: 0,
+        };
+        assert_eq!(capture_selection_with_backend(&mut uia_only_backend), None);
+        assert_eq!(uia_only_backend.uia_calls, 1);
+        assert_eq!(uia_only_backend.fallback_calls, 0);
     }
 
     #[test]
